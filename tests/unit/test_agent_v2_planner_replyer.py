@@ -67,12 +67,29 @@ class PlannerV2Tests(unittest.TestCase):
         self.assertFalse(_valid_plan_v2('{"action":"reply","confidence":99}'))
 
     def test_guidance_is_bounded_and_does_not_claim_tools_succeeded(self):
+        from zhuangfy.agent_v2.replyer import REPLYER_OUTPUT_RULE
         long = "a" * 3000
         plan = parse_plan_v2(json.dumps({"action":"reply","confidence":0.9,"attention":long,
             "prefer":[long] * 20,"avoid":[long] * 20}))
         hint = plan.prompt()
-        self.assertLessEqual(len(hint), 1400)
-        self.assertIn("只有真正使用且成功完成的工具", hint)
+        self.assertLessEqual(len(hint), 400)
+        # Ownership moved: the tool-claim rule lives in the output rule that the
+        # per-turn brief prepends exactly once, not in every guidance string.
+        self.assertIn("只有真正使用且成功完成的工具操作", REPLYER_OUTPUT_RULE)
+        self.assertNotIn("只有真正使用且成功完成的工具操作", hint)
+
+    def test_group_participation_note_tells_the_planner_it_may_decline(self):
+        captured = {}
+        def invoke(*args, **kwargs):
+            captured.update(kwargs)
+            return '{"action":"stop","confidence":0.9}'
+        with patch.dict(sys.modules, {"zhuangfy.llm.routes": SimpleNamespace(invoke_stage=invoke)}):
+            plan_turn_v2(SimpleNamespace(system_prompt="你是庄方宜。"), "key", [],
+                         "这个方案可行吗？",
+                         group_participation_note="群聊：没有人点名你。")
+        prompt = captured["system_prompt"]
+        self.assertIn("【群聊参与（宿主规则）】", prompt)
+        self.assertIn("没有人点名你", prompt)
 
     def test_existing_stage_router_is_reused(self):
         captured = {}
@@ -80,7 +97,7 @@ class PlannerV2Tests(unittest.TestCase):
             captured["args"] = args
             captured["kwargs"] = kwargs
             return '{"action":"reply","confidence":0.88,"social_intent":"好感表达"}'
-        with patch.dict(sys.modules, {"model_routes": SimpleNamespace(invoke_stage=invoke)}):
+        with patch.dict(sys.modules, {"zhuangfy.llm.routes": SimpleNamespace(invoke_stage=invoke)}):
             plan = plan_turn_v2(
                 SimpleNamespace(system_prompt="庄方宜的人格"), "fake", [],
                 "[图片]", visual_context="一张表达好感的卡通图片", trace_id="turn1")
@@ -150,12 +167,18 @@ class PlannerV3Tests(unittest.TestCase):
         def invoke(*args, **kwargs):
             captured.update(kwargs)
             return self.decision()
-        with patch.dict(sys.modules, {"model_routes": SimpleNamespace(invoke_stage=invoke)}):
+        with patch.dict(sys.modules, {"zhuangfy.llm.routes": SimpleNamespace(invoke_stage=invoke)}):
             plan = plan_turn_v3(SimpleNamespace(system_prompt=ZHUANG_FANGYI_V1.prompt()), "key",
                                 [], "今天怎么样？")
         self.assertEqual(plan.action, "reply")
         self.assertEqual(captured["planner_schema"], DECISION_SCHEMA)
-        self.assertIn(ZHUANG_FANGYI_V1.prompt(), captured["system_prompt"])
+        # The Planner receives whole characteristic paragraphs, not a fixed
+        # character slice: identity and background are present, the tail is
+        # explicitly marked as omitted instead of being cut mid-sentence.
+        planner_prompt = captured["system_prompt"]
+        self.assertIn("你是庄方宜", planner_prompt)
+        self.assertIn("（后文略）", planner_prompt)
+        self.assertNotIn(ZHUANG_FANGYI_V1.prompt(), planner_prompt)
         self.assertTrue(captured["response_validator"](self.decision()))
         self.assertFalse(captured["response_validator"]('{"action":"reply"}'))
 

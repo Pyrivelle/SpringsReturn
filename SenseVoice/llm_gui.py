@@ -25,6 +25,7 @@ from llm import (ROOT, DEFAULT_PROMPT, LlmSettings, PROVIDERS, PROVIDER_BASE_URL
                  load_key, load_settings, save_key, save_settings)
 from model_catalog import ModelCatalogWorker
 from model_routes import can_attempt_stage
+from zhuangfy.llm.chatgpt_subscription import desktop_model
 from persona_packs import BUILTIN_PACKS, matching_pack
 
 
@@ -315,7 +316,7 @@ class ChatWindow(QMainWindow):
         settings = self.current_settings()
         key = load_key(settings.provider)
         try:
-            if not can_attempt_stage("reply", settings, key):
+            if not desktop_model() and not can_attempt_stage("reply", settings, key):
                 self.status.setText("回复阶段没有可用的 API 密钥或本地服务，请先配置模型路由")
                 return
         except (OSError, ValueError, TypeError) as error:
@@ -336,8 +337,13 @@ class ChatWindow(QMainWindow):
 
     @Slot(str)
     def show_reply(self, reply: str) -> None:
-        assert self.worker is not None
+        if self.worker is None or self.sender() not in (None, self.worker):
+            return
         message = self.worker.message
+        if not self.worker.delivery.display(
+                self.worker.turn_id, "desktop:text",
+                lambda: self.transcript.appendPlainText(f"你：{message}\n庄方宜：{reply}\n")):
+            return
         if not self.worker.memory_command:
             self.dialogue.commit(message, reply, self.worker.emotion_candidate)
         else:
@@ -351,7 +357,6 @@ class ChatWindow(QMainWindow):
                 self.context_store.save("desktop:text", self.dialogue)
             except Exception as error:
                 print(f"桌面上下文保存失败：{type(error).__name__}")
-        self.transcript.appendPlainText(f"你：{message}\n庄方宜：{reply}\n")
         log_event("文字", "回复", reply)
         self.input.clear()
         self.status.setText("回复完成")
@@ -359,24 +364,28 @@ class ChatWindow(QMainWindow):
                 and self.worker.remote_client is not None):
             remote_writer = RemoteMemoryWriteWorker(
                 self.worker.remote_client, self.worker.remote_identity,
-                self.worker.remote_memory_ref, self.worker.turn_id, reply, self)
+                self.worker.remote_memory_ref, self.worker.delivery.accepted, reply, self)
             self.memory_workers.add(remote_writer)
             remote_writer.failed.connect(self.show_memory_warning)
-            remote_writer.finished.connect(lambda w=remote_writer: self.memory_write_finished(w))
+            remote_writer.finished.connect(self.memory_write_finished)
             remote_writer.start()
         if (self.worker.settings.memory_enabled and not self.worker.memory_command
                 and legacy_memory_allowed("desktop")):
             writer = MemoryWriteWorker(message, reply, self)
             self.memory_workers.add(writer)
             writer.failed.connect(self.show_memory_warning)
-            writer.finished.connect(lambda w=writer: self.memory_write_finished(w))
+            writer.finished.connect(self.memory_write_finished)
             writer.start()
 
     @Slot(str)
     def show_memory_warning(self, warning: str) -> None:
         self.status.setText(warning)
 
-    def memory_write_finished(self, worker: MemoryWriteWorker) -> None:
+    @Slot()
+    def memory_write_finished(self) -> None:
+        worker = self.sender()
+        if worker is None:
+            return
         self.memory_workers.discard(worker)
         worker.deleteLater()
 

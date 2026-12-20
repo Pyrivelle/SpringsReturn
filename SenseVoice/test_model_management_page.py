@@ -31,13 +31,49 @@ class ModelManagementPageTests(unittest.TestCase):
                 self.assertEqual(page.table.columnCount(), 5)
                 self.assertTrue(page.table.cellWidget(0, 4).findChildren(QPushButton)[0].isEnabled())
                 self.assertEqual(page.providers.item(1).text(), "本地服务")
-                self.assertFalse(page.stage_temperature.isEnabled())
-                page.tabs.setCurrentIndex(1)
+                self.assertEqual(page.tabs.currentIndex(), 0)
+                self.assertFalse(page.assignment_efforts[0].isEnabled())
                 page.stages.setCurrentRow(0)
                 self.assertEqual(page.assignment_boxes[0].currentData(), "local_chat")
                 page.save_function_assignment()
                 persist.assert_called_once_with(registry)
                 self.assertEqual(page.registry.reply, ("local_chat",))
+            finally:
+                page.close()
+
+    def test_catalog_model_can_be_assigned_without_registration_with_independent_efforts(self):
+        connection = ProviderConnection("local", "Local", "custom", "http://127.0.0.1:11434/v1")
+        model = RegisteredModel("local_model", "Local", connection.id, "local")
+        registry = ModelRegistry((connection,), (model,), (model.id,), (model.id,))
+        with patch("model_management_page.load_registry", return_value=registry), \
+             patch("model_management_page.persist_registry") as persist:
+            page = ModelManagementPage()
+            try:
+                page.subscription_page.catalog_changed.emit(["gpt-6.2-sol"])
+                choice = "subscription:gpt-6.2-sol"
+                page.assignment_boxes[0].setCurrentIndex(page.assignment_boxes[0].findData(choice))
+                page.assignment_efforts[0].setCurrentIndex(page.assignment_efforts[0].findData("low"))
+                page.stages.setCurrentRow(1)
+                page.assignment_boxes[0].setCurrentIndex(page.assignment_boxes[0].findData(choice))
+                page.assignment_efforts[0].setCurrentIndex(page.assignment_efforts[0].findData("high"))
+                page.save_function_assignment()
+                model_id = page.registry.planner[0]
+                self.assertEqual(page.registry.reply, (model.id,))
+                self.assertEqual(page.registry.stage_efforts, {"planner": {model_id: "high"}})
+                page.stages.setCurrentRow(0)
+                self.assertEqual(page.assignment_boxes[0].currentData(), model_id)
+                self.assertEqual(page.assignment_efforts[0].currentData(), "low")
+                page.save_function_assignment()
+                self.assertEqual(page.registry.reply, (model_id,))
+                self.assertEqual(page.registry.stage_efforts,
+                                 {"reply": {model_id: "low"}, "planner": {model_id: "high"}})
+                self.assertEqual(persist.call_count, 2)
+                from zhuangfy.llm.routes import ModelRoutes
+                routes = page.registry.materialize(ModelRoutes())
+                self.assertEqual(routes.planner.candidates[0].reasoning_effort, "high")
+                self.assertEqual(routes.reply.candidates[0].reasoning_effort, "low")
+                page.stages.setCurrentRow(2)
+                self.assertEqual(page.assignment_boxes[0].findData(model_id), -1)
             finally:
                 page.close()
 

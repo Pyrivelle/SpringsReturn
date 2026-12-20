@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QIODevice, Qt, QTimer, Signal
+from PySide6.QtCore import QBuffer, QIODevice, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox,
@@ -13,12 +13,12 @@ from PySide6.QtWidgets import (
 
 from activity_log import log_event
 from chat_sessions import ChatSessions
-from dialogue_context import DialogueStore
 from chat_worker import ChatWorker, MemoryWriteWorker, RemoteMemoryWriteWorker
-from desktop_scheduled import DesktopScheduledWorker, DesktopPersonLinkWorker
+from desktop_scheduled import DesktopPersonLinkWorker
 from zhuangfy.memory.routing import legacy_memory_allowed
 from llm import load_key, load_settings
 from model_routes import can_attempt_stage
+from zhuangfy.llm.chatgpt_subscription import desktop_model
 from turn_planner import PlannerSettings
 from zhuangfy.agent_v2.desktop_identity import channel_user_id
 from zhuangfy.agent_v2.scheduled_tasks import (ScheduledTaskStore, bounded_context,
@@ -47,6 +47,8 @@ class ChatPage(QWidget):
 
     def __init__(self, parent=None, store: ChatSessions | None = None):
         super().__init__(parent)
+        # QStackedWidget reparents pages. Keep the actual host explicitly.
+        self.host = parent
         self.store = store or ChatSessions()
         self.chat_id = None
         self.dialogue = None
@@ -57,16 +59,7 @@ class ChatPage(QWidget):
         self._attachment: bytes | None = None
         self.scheduled_store = ScheduledTaskStore(
             Paths.current().project_data_root / "scheduled_tasks.sqlite3")
-        self.scheduled_worker: DesktopScheduledWorker | None = None
         self.person_link_workers: set[DesktopPersonLinkWorker] = set()
-        self.scheduled_timer = QTimer(self)
-        self.scheduled_timer.timeout.connect(self._check_scheduled)
-        try:
-            if PlannerSettings.load(Paths.current().project_root /
-                                    "cognition_settings.json").scheduled_tasks_enabled:
-                self.scheduled_timer.start(1000)
-        except (OSError, ValueError):
-            pass
         self.setObjectName("chatPage")
 
         outer = QHBoxLayout(self)
@@ -280,7 +273,6 @@ class ChatPage(QWidget):
         self._scroll_end()
 
     def _scroll_end(self) -> None:
-        from PySide6.QtCore import QTimer
         QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(
             self.scroll.verticalScrollBar().maximum()))
 
@@ -339,14 +331,13 @@ class ChatPage(QWidget):
         if not message:
             self.status.setText("请先输入消息")
             return
-        planner_settings = PlannerSettings.load(Paths.current().project_root /
-                                                "cognition_settings.json")
+        planner_settings = PlannerSettings.load(Paths.current().config_file("cognition_settings.json"))
         intent = (parse_scheduled_intent(message) if image is None and
                   planner_settings.scheduled_tasks_enabled else None)
         settings = load_settings()
         key = load_key(settings.provider)
         try:
-            if not can_attempt_stage("reply", settings, key):
+            if not desktop_model() and not can_attempt_stage("reply", settings, key):
                 raise ValueError("回复阶段没有可用模型；请先到模型管理配置 API")
             if image is not None and not can_attempt_stage("vision", settings, key):
                 raise ValueError("识图阶段没有可用模型；请先到模型管理配置识图 API")
@@ -406,88 +397,31 @@ class ChatPage(QWidget):
             log_event("文字", "定时已创建", f"{task.id} · {intent.delay_seconds} 秒后到期")
             linker = DesktopPersonLinkWorker(task, self.scheduled_store, self)
             self.person_link_workers.add(linker)
-            linker.finished.connect(lambda w=linker: self._person_link_finished(w))
+            linker.finished.connect(self._person_link_finished)
             linker.start()
         except Exception as error:
             if task is not None:
                 self.scheduled_store.cancel_task(task.id)
             self.status.setText(f"定时任务创建失败：{type(error).__name__}")
 
-    def _check_scheduled(self) -> None:
-        if self.scheduled_worker is not None or self.worker is not None:
-            return
-        try:
-            due = self.scheduled_store.due_for_channel(
-                "desktop", time.time(), 1, external_user_id=channel_user_id())
-            if not due:
-                due = self.scheduled_store.due_for_channel("qq", time.time(), 1)
-            if not due:
-                return
-            task = due[0]
-            if task.channel == "desktop":
-                if task.conversation_ref == "desktop:voice":
-                    chat_id = "voice"
-                    parent = self.parent()
-                    voice = getattr(parent, "voice_window", None)
-                    if voice is not None:
-                        recent = bounded_context(voice.chat_history[-8:])
-                    else:
-                        store = DialogueStore(Paths.current().data_root /
-                                              "conversation_data" / "desktop_context.sqlite3")
-                        recent = bounded_context(store.load("desktop:voice").history[-8:])
-                else:
-                    chat_id = task.conversation_ref.removeprefix("desktop:chat:")
-                    _, _, messages = self.store.load(chat_id)
-                    recent = bounded_context(messages[-8:])
-            else:
-                chat_id = ""
-                planner = PlannerSettings.load(Paths.current().project_root /
-                                               "cognition_settings.json")
-                recent = []
-                if task.user_id in planner.persist_private_ids:
-                    scope = f"bot:{task.bot_id}:private:0:{task.user_id}"
-                    store = DialogueStore(Paths.current().data_root /
-                                          "conversation_data" / "qq_context.sqlite3")
-                    recent = bounded_context(store.load(scope).history[-8:])
-            worker = DesktopScheduledWorker(task, recent, self)
-            self.scheduled_worker = worker
-            if task.channel == "desktop":
-                worker.generated.connect(lambda task_id, reply, target=chat_id:
-                                         self._scheduled_reply(task_id, target, reply))
-            else:
-                worker.generated.connect(self._scheduled_qq_prepared)
-            worker.failed.connect(self._scheduled_failed)
-            worker.finished.connect(self._scheduled_finished)
-            worker.start()
-        except KeyError:
-            # A deleted chat cannot receive a popup; preserve the task for
-            # explicit recovery rather than silently claiming delivery.
-            return
-        except Exception as error:
-            log_event("文字", "定时检查失败", type(error).__name__)
-
-    def _scheduled_qq_prepared(self, task_id: str, reply: str) -> None:
-        if self.scheduled_store.prepare(task_id, reply):
-            log_event("QQ", "定时已生成", f"{task_id} · 等待原 QQ 通道投递")
-
-    def _scheduled_reply(self, task_id: str, chat_id: str, reply: str) -> None:
+    def _scheduled_reply(self, task_id: str, chat_id: str, reply: str) -> bool:
+        """False asks the driver to retain this draft and try displaying it later."""
+        if self.host is not None and getattr(self.host, "_closing", False):
+            return False
         if self.worker is not None:
-            QTimer.singleShot(500, lambda: self._scheduled_reply(task_id, chat_id, reply))
-            return
+            return False
         if chat_id == "voice":
-            parent = self.parent()
-            voice = getattr(parent, "voice_window", None)
+            voice = getattr(self.host, "voice_window", None)
             if voice is not None and voice.active_turn is not None:
-                QTimer.singleShot(500, lambda: self._scheduled_reply(task_id, chat_id, reply))
-                return
-        elif self.parent() is None and not self.isVisible():
-            return
+                return False
+        elif self.host is None and not self.isVisible():
+            return False
         if not self.scheduled_store.claim(task_id):
-            return
+            return True
         try:
             # The tray keeps the app alive while the console is hidden. Open
             # the exact source conversation before acknowledging delivery.
-            parent = self.parent()
+            parent = self.host
             if chat_id == "voice":
                 if parent is None or not hasattr(parent, "open_voice"):
                     raise RuntimeError("Voice window unavailable")
@@ -521,24 +455,26 @@ class ChatPage(QWidget):
             self.scheduled_store.finish(task_id, delivered=False,
                                         error_kind=type(error).__name__)
             log_event("文字", "定时投递状态不明", type(error).__name__)
+        return True
 
-    def _scheduled_failed(self, task_id: str, error_kind: str) -> None:
-        self.scheduled_store.generation_failed(task_id, error_kind=error_kind)
-        log_event("文字", "定时生成失败", error_kind)
-
-    def _scheduled_finished(self) -> None:
-        worker = self.scheduled_worker
-        self.scheduled_worker = None
-        if worker is not None:
-            worker.deleteLater()
-
-    def _person_link_finished(self, worker: DesktopPersonLinkWorker) -> None:
+    @Slot()
+    def _person_link_finished(self) -> None:
+        worker = self.sender()
+        if worker is None:
+            return
         self.person_link_workers.discard(worker)
         worker.deleteLater()
 
     def _reply(self, reply: str) -> None:
         worker = self.worker
         if worker is None or self.chat_id is None:
+            return
+        if self.sender() not in (None, worker):
+            return
+        if worker.conversation_id != f"desktop:chat:{self.chat_id}":
+            return
+        if not worker.delivery.display(worker.turn_id, worker.conversation_id,
+                                       lambda: self._add_message("assistant", reply)):
             return
         self._pending_image = None
         if not worker.memory_command:
@@ -549,7 +485,6 @@ class ChatPage(QWidget):
             self.dialogue.history = self.dialogue.history[-12:]
         self.store.append(self.chat_id, "assistant", reply)
         self.store.save_context(self.chat_id, self.dialogue)
-        self._add_message("assistant", reply)
         if not worker.memory_command:
             try:
                 commit_delivered_evidence(
@@ -571,7 +506,7 @@ class ChatPage(QWidget):
         if not worker.memory_command and worker.remote_memory_ref is not None and worker.remote_client is not None:
             writer = RemoteMemoryWriteWorker(
                 worker.remote_client, worker.remote_identity, worker.remote_memory_ref,
-                worker.turn_id, reply, self)
+                worker.delivery.accepted, reply, self)
             self._start_memory_writer(writer)
         if (worker.settings.memory_enabled and not worker.memory_command
                 and legacy_memory_allowed("desktop")):
@@ -580,10 +515,14 @@ class ChatPage(QWidget):
     def _start_memory_writer(self, writer) -> None:
         self.memory_workers.add(writer)
         writer.failed.connect(self._warning)
-        writer.finished.connect(lambda w=writer: self._memory_finished(w))
+        writer.finished.connect(self._memory_finished)
         writer.start()
 
-    def _memory_finished(self, worker) -> None:
+    @Slot()
+    def _memory_finished(self) -> None:
+        worker = self.sender()
+        if worker is None:
+            return
         self.memory_workers.discard(worker)
         worker.deleteLater()
 
@@ -621,9 +560,6 @@ class ChatPage(QWidget):
         self.delete_button.setEnabled(not busy)
 
     def shutdown(self) -> None:
-        self.scheduled_timer.stop()
-        if self.scheduled_worker is not None and self.scheduled_worker.isRunning():
-            self.scheduled_worker.wait()
         for worker in list(self.person_link_workers):
             if worker.isRunning():
                 worker.wait()

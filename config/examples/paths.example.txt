@@ -1,7 +1,7 @@
-# Model and external-engine overrides used by the existing runtime.
-# The current checkout keeps its configuration, databases and model weights
-# under SenseVoice/ until all runtime modules are migrated.
-# ZHUANGFY_MODELS_DIR=C:\\path\\to\\models
-# ZHUANGFY_GPT_SOVITS_DIR=C:\\CProj\\Airi\\GPT-SoVITS
-# ZHUANGFY_SNOWLUMA_DIR=C:\\CProj\\Airi\\SnowLuma
-# ZHUANGFY_VOICE_TRAINING_DIR=C:\\CProj\\Airi\\zhaungfyvoice
+# Optional environment overrides, higher priority than config/local_paths.json.
+# ZHUANGFY_MODELS_DIR=D:\Resources\SenseVoice\models
+# ZHUANGFY_SAMPLES_DIR=D:\Resources\SenseVoice\samples
+# ZHUANGFY_GPT_SOVITS_DIR=D:\Engines\GPT-SoVITS
+# ZHUANGFY_SNOWLUMA_DIR=D:\Engines\SnowLuma
+# ZHUANGFY_VOICE_TRAINING_DIR=D:\Resources\voice
+# ZHUANGFY_CHARACTER_SKILL_DIR=D:\Resources\zhuang-fangyi-skill

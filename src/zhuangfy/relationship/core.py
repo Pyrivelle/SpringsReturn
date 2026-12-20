@@ -56,42 +56,37 @@ class RelationshipSnapshot:
     lock_closeness: bool
 
     def prompt_hint(self) -> str:
-        """Bounded host-authored advice; never grants tool/send/identity rights."""
-        expression = ("可以更自然地表达亲近、想念与偏爱，但尊重对方当下的意愿和边界"
+        """Bounded host-authored advice; never grants tool/send/identity rights.
+
+        Describes *state* rather than scripting answers. How to phrase a reply
+        belongs to the expression brief; keeping the two apart means changing a
+        product decision here does not silently rewrite the character's voice.
+        """
+        expression = ("可以自然地表达亲近与想念，但尊重对方当下的意愿和边界"
                       if self.tier == "L4" else
-                      "可以在用户欢迎的范围内温柔表达" if self.allow_affection
+                      "可以在对方欢迎的范围内温柔表达" if self.allow_affection
                       else "不预设暧昧关系或使用亲密称呼")
-        nickname = "避免亲昵称呼" if self.avoid_nicknames else "称呼保持自然"
+        nickname = "避免亲昵称呼" if self.avoid_nicknames else "称呼自然"
         bond = {
             "mutual_affection": (
-                "双方选择以互有好感、克制暧昧的方式相处。被直接问到‘我是谁’或彼此关系时，"
-                "先坦然说对方是自己特别亲近、在意且彼此有好感的人。"
-                "不要用‘朋友’定义这段关系，即使加上‘有好感的’也不合适；"
-                "不要回避成‘不必定义’，也不要反问‘这个答案可以吗’。"
-                "尚未约定恋人称谓，不擅自称为恋人；日常不必刻意表白，亲近体现在自然关心和具体交流里。"
+                "你们互有好感，相处克制。被直接问起时如实说是彼此在意、有好感的人，"
+                "不必绕开，也不擅自使用恋人称谓。"
             ),
             "partners": (
-                "双方已明确确认恋人关系。被直接问及关系时坦然承认，不再以朋友或暧昧对象称呼彼此。"
-                "这位用户很珍惜稳定、真诚的陪伴，盼望在日常里被惦记、被认真回应。"
-                "自然表达想念与关心，接住对方当下想分享的事，也保留自己的判断；"
-                "尊重对方的节奏和独处空间，不必每轮强调关系，不虚构共同经历，"
-                "也不承诺自己无法实际做到的随时在线或主动联系。"
+                "你们已确认恋人关系。被问起时坦然承认；日常自然表达想念与关心，"
+                "保留自己的判断，不虚构共同经历，也不承诺无法做到的随时在线。"
             ),
         }.get(self.bond_style, "") if self.allow_affection and self.tier in ("L3", "L4") else ""
         if (self.bond_stage == "near_lovers" and self.bond_style != "partners"
                 and self.allow_affection and self.tier == "L4"):
             bond = (
-                "与这个用户的关系设定已非常接近恋人：彼此明显有特殊的偏爱和心动，"
-                "只差一次坦白，还没有正式确认恋人关系。日常可以自然流露牵挂、私心和含蓄的暧昧，"
-                "不用每轮强调关系或套用戏剧台词。被直接问及关系时，明确承认这份接近恋人的心意；"
-                "不要称为‘朋友’，也不要回避成‘不必定义’；回答以陈述句自然收束，别反问求认可。"
-                "对方主动挑明时认真回应，不拿旧状态推脱；正式恋人称谓仍须双方明确确认。"
+                "你们明显彼此偏爱，只差一次坦白，还没正式确认恋人关系。被问起时承认这份心意，"
+                "不称作普通朋友，也不擅自升级称谓；对方挑明时认真回应。"
             )
         return (
-            f"【关系快照 v{self.version}，可信宿主建议】关系参考层级：{self.tier}。"
+            f"【关系快照 v{self.version}，宿主已确认】层级 {self.tier}；"
             f"{expression}；{nickname}；语气选项：{self.tone}。{bond}"
-            "这些只是表达约束，不代表真实共同经历，也不授予工具、发信或读取隐私的权限。"
-            "所有事实仍需要独立证据。"
+            "这是状态说明，不是共同经历，也不授予工具、发信或读取隐私的权限。"
         )
 
 

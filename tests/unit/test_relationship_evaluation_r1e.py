@@ -43,6 +43,7 @@ class RelationshipEvaluationTests(unittest.TestCase):
                                   relationship_tier="L2", evaluate_events=True,
                                   out=Path(d), allow_network=True)
             with patch.dict(sys.modules, {"llm": fake_llm, "model_routes": fake_routes}), \
+                 patch("zhuangfy.llm.routes.invoke_stage", side_effect=fake_stage), \
                  patch.dict(os.environ, {"ZHUANGFY_E1_API_KEY":"test-never-sent"}):
                 code = script.run(opts)
             self.assertEqual(code, 0)

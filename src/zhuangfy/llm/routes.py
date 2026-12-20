@@ -15,10 +15,12 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
+from . import chatgpt_subscription as subscription
 from .providers import (
     ROOT, ENV_FILE, LlmSettings, ModelRequestError, chat, load_key,
 )
 from zhuangfy.observability.activity_log import log_event
+from zhuangfy.paths import Paths
 
 ROUTES_FILE = ROOT / "model_routes.json"
 STAGES = ("planner", "reply", "vision")
@@ -36,6 +38,7 @@ class ModelCandidate:
     enabled: bool = True
     thinking: str = "auto"
     planner_format: str = "auto"  # auto/prompt/json_object/json_schema
+    reasoning_effort: str = ""
 
     def validated(self) -> "ModelCandidate":
         if not IDENTIFIER.fullmatch(self.id):
@@ -46,6 +49,9 @@ class ModelCandidate:
             raise ValueError("Planner structured format invalid")
         if self.thinking not in {"auto", "enabled", "disabled"}:
             raise ValueError("模型候选的思考设置无效")
+        if self.reasoning_effort and (self.provider != subscription.PROVIDER or
+                self.reasoning_effort not in subscription.reasoning_levels(self.model.strip())):
+            raise ValueError("模型候选的推理等级无效")
         normalized = LlmSettings(self.provider, self.base_url, self.model).validated()
         return replace(self, base_url=normalized.base_url, model=normalized.model)
 
@@ -93,6 +99,8 @@ class ModelRoutes:
         for stage in STAGES:
             policy = self.for_stage(stage).validated()
             for item in policy.candidates:
+                if stage == "vision" and item.provider == subscription.PROVIDER:
+                    raise ValueError("ChatGPT 订阅模型只可分配给 Reply 或 Planner")
                 if (item.id in used and
                         (used[item.id].provider, used[item.id].base_url, used[item.id].model)
                         != (item.provider, item.base_url, item.model)):
@@ -128,7 +136,7 @@ def _read_policy(raw: object, stage: str) -> StagePolicy:
         candidates.append(ModelCandidate(
             item["id"], item["provider"], item["base_url"], item["model"],
             item.get("enabled", True), item.get("thinking", "auto"),
-            item.get("planner_format", "auto")).validated())
+            item.get("planner_format", "auto"), item.get("reasoning_effort", "")).validated())
     fallback = getattr(ModelRoutes(), stage)
     kwargs = {field: raw.get(field, getattr(fallback, field))
               for field in ("retries", "retry_delay", "timeout", "total_timeout")}
@@ -137,6 +145,7 @@ def _read_policy(raw: object, stage: str) -> StagePolicy:
 
 def load_routes(path: Path = ROUTES_FILE) -> ModelRoutes:
     """Missing file retains old one-model behavior; invalid file reports error."""
+    path = Paths.current().settings_source(path)
     if not path.is_file():
         return ModelRoutes()
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -154,7 +163,8 @@ def save_routes(config: ModelRoutes, path: Path = ROUTES_FILE) -> None:
         raw[stage] = {
             "candidates": [dict(id=item.id, provider=item.provider, base_url=item.base_url,
                                 model=item.model, enabled=item.enabled, thinking=item.thinking,
-                                planner_format=item.planner_format)
+                                planner_format=item.planner_format,
+                                **({"reasoning_effort": item.reasoning_effort} if item.reasoning_effort else {}))
                            for item in policy.candidates],
             "retries": policy.retries,
             "retry_delay": policy.retry_delay,
@@ -186,10 +196,13 @@ def _route_target(provider: str, base_url: str) -> str:
 
 
 def load_route_key(route_id: str, provider: str, base_url: str) -> str:
+    if provider == subscription.PROVIDER:
+        return ""
     name = route_secret_name(route_id)
     stored = {}
     try:
-        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        source = Paths.current().secret_source(ENV_FILE, name)
+        for line in source.read_text(encoding="utf-8-sig").splitlines():
             key, sep, value = line.partition("=")
             if sep:
                 stored[key.strip()] = value.strip().strip('"').strip("'")
@@ -200,7 +213,7 @@ def load_route_key(route_id: str, provider: str, base_url: str) -> str:
     # per-route secrets, so editing its key changes the active credential.
     try:
         from .model_registry import REGISTRY_FILE, load_provider_key, load_registry
-        if REGISTRY_FILE.is_file():
+        if Paths.current().settings_source(REGISTRY_FILE).is_file():
             registry = load_registry()
             model = next((item for item in registry.models if item.id == route_id), None)
             connection = next((item for item in registry.providers
@@ -272,7 +285,8 @@ def can_attempt_stage(stage: str, settings: LlmSettings, legacy_key: str) -> boo
         if stage == "vision":
             return False
         return not policy.candidates and (bool(legacy_key) or settings.provider == "custom")
-    return any(item.provider == "custom" or bool(load_route_key(item.id, item.provider, item.base_url))
+    return any(subscription.connected() if item.provider == subscription.PROVIDER else
+               item.provider == "custom" or bool(load_route_key(item.id, item.provider, item.base_url))
                for item in active)
 
 
@@ -295,6 +309,7 @@ def invoke_stage(
     response_validator: Callable[[str], bool] | None = None,
     image_data_url: str | None = None,
     planner_schema: dict | None = None,
+    desktop_reply: bool = False,
 ) -> str:
     """Try the stage's ordered endpoints. Only retries generation, never delivery.
 
@@ -310,6 +325,19 @@ def invoke_stage(
         raise ValueError("识图阶段必须携带图片，其他阶段不能携带图片")
     config = routes if routes is not None else load_routes()
     policy = config.for_stage(stage).validated()
+    if desktop_reply and stage == "reply" and not any(
+        item.enabled and item.provider == subscription.PROVIDER for item in policy.candidates
+    ):
+        enabled, model, reasoning_effort = subscription.desktop_selection()
+        if enabled and model:
+            selected = replace(settings, provider=subscription.PROVIDER,
+                               base_url=subscription.BASE_URL, model=model,
+                               system_prompt=system_prompt if system_prompt is not None else settings.system_prompt)
+            return chat(selected, "", history, user_text, memories=memories,
+                        emotion_context=emotion_context, context_notes=context_notes,
+                        group_context=group_context, skill_context=skill_context,
+                        tool_context=tool_context, visual_context=visual_context, stage="回复",
+                        reasoning_effort=reasoning_effort)
     candidates = [item for item in policy.candidates if item.enabled]
     if not candidates:
         if policy.candidates:
@@ -348,6 +376,7 @@ def invoke_stage(
                     group_context=group_context, skill_context=skill_context,
                     tool_context=tool_context,
                     timeout=timeout, stage=label,
+                    **({"reasoning_effort": item.reasoning_effort} if item.reasoning_effort else {}),
                     **({"thinking": item.thinking} if item.thinking != "auto" else {}),
                     **({"force_json": True} if stage == "planner"
                        and item.planner_format != "prompt" and (
@@ -356,7 +385,8 @@ def invoke_stage(
                                or (item.planner_format == "auto" and
                                    selected_settings.provider == "siliconflow"))
                            or planner_schema is None and candidate_index > 0
-                           and selected_settings.provider == "siliconflow") else {}),
+                           and selected_settings.provider == "siliconflow"
+                           or selected_settings.provider == subscription.PROVIDER) else {}),
                     **({"structured_format": {
                         "type": "json_schema",
                         "json_schema": {"name": "planner_decision_v3",
@@ -392,8 +422,9 @@ def invoke_stage(
                                 emotion_context=emotion_context,
                                 context_notes=context_notes,
                                 timeout=min(float(policy.timeout), remaining), stage=label,
-                                force_json=selected_settings.provider == "siliconflow"
+                                force_json=selected_settings.provider in {"siliconflow", subscription.PROVIDER}
                                 and item.planner_format != "prompt",
+                                **({"reasoning_effort": item.reasoning_effort} if item.reasoning_effort else {}),
                                 **({"structured_format": {
                                     "type": "json_schema",
                                     "json_schema": {"name": "planner_decision_v3",

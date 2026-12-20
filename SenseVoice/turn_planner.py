@@ -42,9 +42,12 @@ class PlannerSettings:
     relationship_evolution_r1_enabled: bool = False  # separate opt-in for LLM event proposals
     agent_v3_enabled: bool = False  # opt-in structured decisions and deferred discovery
     scheduled_tasks_enabled: bool = False  # private one-shot timers, separate from wait
+    planner_owns_delivery: bool = False  # experiment: Planner alone picks voice/text
 
     @classmethod
     def load(cls, path: Path) -> "PlannerSettings":
+        from zhuangfy.paths import Paths
+        path = Paths.current().settings_source(path)
         if not path.is_file():
             return cls()
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -79,6 +82,9 @@ class PlannerSettings:
         r1_evolution = raw.get("relationship_evolution_r1_enabled", False)
         v3_enabled = raw.get("agent_v3_enabled", False)
         scheduled_tasks = raw.get("scheduled_tasks_enabled", False)
+        owns_delivery = raw.get("planner_owns_delivery", False)
+        if type(owns_delivery) is not bool:
+            raise ValueError("Planner 投递决定开关必须是布尔值")
         if type(v3_enabled) is not bool or (v3_enabled and not v2_enabled):
             raise ValueError("Planner V3 requires enabled Agent V2")
         if type(scheduled_tasks) is not bool or (scheduled_tasks and not v2_enabled):
@@ -102,7 +108,8 @@ class PlannerSettings:
         return cls(raw.get("enabled", False), model.strip(), frozenset(ids), desktop,
                    frozenset(memory_ids), skill, v2_enabled, silent_private,
                    silent_group, wait_max, tools_enabled, max_rounds, max_tools,
-                   core_v2, lore_v1, r1, r1_evolution, v3_enabled, scheduled_tasks)
+                   core_v2, lore_v1, r1, r1_evolution, v3_enabled, scheduled_tasks,
+                   owns_delivery)
 
 
 @dataclass(frozen=True)
@@ -171,7 +178,7 @@ def plan_turn(settings, api_key: str, history: list[dict[str, str]],
     """Planner may fail or return invalid JSON; callers safely fall back."""
     if not config.enabled:
         return TurnPlan()
-    from model_routes import invoke_stage
+    from zhuangfy.llm.routes import invoke_stage
     prompt = PLANNER_PROMPT if allow_voice else PLANNER_PROMPT + "\n本轮只能回复文字，delivery 必须为 text。"
     reply = invoke_stage(
         "planner", settings, api_key, history[-8:], user_text[:1500],

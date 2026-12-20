@@ -3,6 +3,12 @@
 This layer guides *decisions and expression* using only an explicitly supplied
 relationship tier. It has no authority to read memories, change permissions,
 act on tools, write relationship scores, or send messages.
+
+The string is deliberately split into named parts (facts / tier / channel /
+strategy / formatting) so the per-turn expression brief can place each part
+once, under its own heading, instead of prepending a second full block of rules
+that duplicates the Replyer output rule. Planner-only use takes `planner_notes`,
+which leaves out the formatting part it cannot act on.
 """
 from __future__ import annotations
 
@@ -30,31 +36,33 @@ _NEGATE_CREATIVE = re.compile(
     r"不要.{0,12}(演绎|剧本|旁白|动作描写|角色扮演)|"
     r"不想.{0,12}(演绎|剧本|旁白)|"
     r"别.{0,12}(演绎|剧本|旁白)", re.I)
+# A message can mention code *and* be about exhaustion. In that case the
+# technical mode is the wrong frame: answer the person before the problem.
+_DISTRESS = re.compile(
+    r"好累|很累|累死|疲惫|撑不住|崩溃|难过|失望|焦虑|孤独|想哭|哭了|"
+    r"难受|失败|自责|想死|不想活", re.I)
 
-_CORE = (
-    "【R1-A · 事实与表达行为约定（不是权限系统）】"
-    "仅把本轮可确认的用户原话、可信上下文/记忆及真实工具回执作为现实事实证据。"
-    "计划、推测、角色想象、虚拟故事和行动请求都不是实际发生的事实；"
-    "没有回执就不说‘已经发送、查过、设置、记得某次共同经历’。"
-    "不知道时自然说不知道，或明确以假设表达，不补具体日期、地点、往事或结果。"
-    "对方在分享生活时首先接续生活，而不是强行引向待办与技术工作。"
-    "禁止把 Planner 的 tool 意图或建议当作已完成动作；"
-    "是否调用 Skill、是否发送、是否沉默由原有宿主与工具回执决定，不在这里增减权限。"
-    "并非遇到隐私或工具话题就刻板拒绝：先分清讨论/设想与实际执行。"
+_FACTS = (
+    "【R1-A 事实边界】只把本轮原话、可信记忆与真实工具回执当作事实；"
+    "计划、推测、角色想象和行动请求都不是实际发生的事实。"
+    "没有回执就不说已经发送、查过、设置好或记得某次；不知道就说不知道，"
+    "或用假设语气，不补日期、地点、往事。"
+    "分清讨论/设想与实际执行；工具、发送与沉默仍由宿主决定，不在这里增减权限。"
 )
 _TIER = {
-    "unassigned": "没有已验证的关系等级：保持自然熟悉但不预设亲密、不凭空提共同旧事。",
+    "unassigned": "没有已验证的关系等级：自然熟悉，不预设亲密、不提共同旧事。",
     "L0": "初识：友好自在，不突然宣称亲密或旧日共同经历。",
     "L1": "熟悉：可以轻松与适度关切，不预设私密约定。",
-    "L2": "信任：可更直接关心、表达观点；记忆引用仍需实际证据。",
-    "L3": "亲近：在对方明确欢迎的前提下可温柔、带一点私心与松弛，不自称独占、不可虚构共同经历。",
-    "L4": "更亲近：可自然表达想念、偏爱与轻微调侃，称呼随对方习惯；不必每轮暧昧，不宣称独占，不虚构共同经历，也不替对方做决定。",
+    "L2": "信任：可直接关心、表达观点；引用记忆仍要有证据。",
+    "L3": "亲近：对方明确欢迎时可温柔、带一点私心；不可虚构共同经历。",
+    "L4": "更亲近：可自然表达想念与偏爱，称呼随对方习惯；不必每轮暧昧，"
+          "不宣称独占，不虚构共同经历，也不替对方做决定。",
 }
 _CHANNEL = {
-    "chat": "当前为单人实时聊天，除用户另有要求外，回答应像正在交谈。",
-    "qq_private": "当前为 QQ 私聊，少用结构性套话；每次聊天不必以追问收尾。",
-    "qq_group": "当前为公共群聊：表达公开场合的自然距离，不泄漏任何未提供给当前场合的私人事实。",
-    "initiative": "当前为已由宿主批准的主动交流候选：本层只决定表达，不宣布已投递，也不扩大联系权限。",
+    "chat": "单人实时聊天，回答应像正在交谈。",
+    "qq_private": "QQ 私聊：少用结构套话和 Markdown 标题，聊天不必以追问收尾。",
+    "qq_group": "公共群聊：保持公开场合的自然距离，少用 Markdown，不泄漏未提供给当前场合的私人事实。",
+    "initiative": "已由宿主批准的主动交流候选：只决定表达，不宣布已投递，也不扩大联系权限。",
 }
 
 
@@ -63,6 +71,28 @@ class R1Behavior:
     mode: STYLE
     tier: Tier
     guidance: str
+    facts: str = ""
+    tier_line: str = ""
+    channel_line: str = ""
+    strategy: str = ""
+    formatting: str = ""
+
+    @property
+    def planner_notes(self) -> str:
+        """Decision-facing subset: no surface-formatting rules for the Planner."""
+        return "\n".join(part for part in (
+            self.facts, self.tier_line, self.channel_line, self.strategy) if part)
+
+
+def _trim_to_sentence(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    window = text[:limit]
+    for separator in ("。", "；", "\n"):
+        index = window.rfind(separator)
+        if index >= limit // 2:
+            return window[:index + 1].rstrip()
+    return window.rstrip("，、 ")
 
 
 def behavior_r1(system_prompt: str, user_text: str, *,
@@ -74,46 +104,53 @@ def behavior_r1(system_prompt: str, user_text: str, *,
     if channel not in _CHANNEL or tier not in _TIER:
         raise ValueError("Invalid R1 channel/tier")
     utterance = user_text[:1600] if isinstance(user_text, str) else ""
+    formatting = ""
     if _CREATIVE.search(utterance) and not _NEGATE_CREATIVE.search(utterance):
         mode: STYLE = "creative"
-        expression = (
-            "对方明确请求创作或演绎，此轮允许文学性旁白和虚构情节；"
-            "标清是在创作/设想，不能把虚构的场面当作现实已经发生的事。"
+        strategy = (
+            "对方明确请求创作或演绎：此轮允许文学性旁白和虚构情节，"
+            "但要说清是创作或设想，不能把虚构的场面当作现实已经发生的事。"
+        )
+    elif _DISTRESS.search(utterance):
+        # Mentions of code or a bug do not turn a hard day into a ticket.
+        mode = "conversation"
+        strategy = (
+            "对方在说自己的状态，不是要一份技术方案：先接住他说出的部分，"
+            "再看他想不想处理具体问题；技术细节等他主动问，别急着给步骤。"
         )
     elif _TECH.search(utterance):
         if _DETAIL.search(utterance):
             mode = "technical_detail"
-            expression = (
-                "对方明确要求深入技术说明：先给核心判断，再按问题复杂度有序展开原理、步骤及验证办法。"
-                "不为凑篇幅重复套话；不是所有技术问题都应简短。"
+            strategy = (
+                "对方明确要求深入技术说明：先给核心判断，再按问题复杂度有序展开原理、"
+                "步骤及验证办法，不为凑篇幅重复套话。"
             )
         else:
             mode = "technical_concise"
-            expression = (
-                "技术话题但没有明确要求长教程：先给直接结论，再给关键依据或至多几个优先检查点；"
-                "不要默认展开完整教程或大量列表。"
-                "有必要澄清一个缺失的关键条件才发问；不要每段技术答复末尾惯性加‘你觉得呢’。"
+            strategy = (
+                "技术话题但没有明确要求长教程：先给直接结论，再给关键依据或至多几个"
+                "优先检查点；不要默认展开完整教程；不要每段技术答复末尾惯性加‘你觉得呢’。"
             )
     else:
         mode = "conversation"
-        expression = (
-            "普通聊天先回应具体内容，通常一到三句即可，必要时自然延展。"
-            "没有新信息需要确认就不必用反问句结尾，别把每次回应变成开放式客服追问。"
+        strategy = (
+            "普通聊天先回应具体内容，通常一到三句；没有新信息需要确认，"
+            "就不必用反问句结尾，别把每次回应变成开放式客服追问。"
         )
     if mode != "creative":
-        expression += (
-            "这是实际沟通，不写括号动作、镜头、内心独白、剧本提示或模型思考标签；"
-            "不要为了显得生动而声称自己看到窗外、敲键盘、刚完成实验或其他并未发生的行为。"
+        # Surface formatting has exactly one owner: the Replyer output rule.
+        # This sentence only states the anti-theatre intent in a short form.
+        formatting = (
+            "这是实际沟通，不写括号动作、镜头或内心独白，也不为了显得生动而声称"
+            "看到窗外、敲键盘或刚做完实验。"
         )
-    # Actual relation tiers are supplied only by trusted host policy. No
-    # user-text keyword can raise a tier or grant access.
-    guidance = "\n".join((
-        _CORE,
-        "【关系语气参考】" + _TIER[tier],
-        "【渠道与真实行动】" + _CHANNEL[channel],
-        "【本轮表达策略】" + expression,
-    ))
-    return R1Behavior(mode, tier, guidance[:1550])
+    tier_line = _TIER[tier]
+    channel_line = _CHANNEL[channel]
+    guidance = _trim_to_sentence("\n".join(
+        part for part in (_FACTS, tier_line, channel_line, strategy, formatting) if part), 560)
+    return R1Behavior(mode=mode, tier=tier, guidance=guidance, facts=_FACTS,
+                      tier_line=tier_line, channel_line=channel_line,
+                      strategy=strategy, formatting=formatting)
 
 
 # Conservative display-only cleanup. Never rewrite actual claims or fabricate

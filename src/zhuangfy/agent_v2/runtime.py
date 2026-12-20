@@ -7,12 +7,12 @@ No channel I/O, model SDK, filesystem, or plugins are imported here.
 from __future__ import annotations
 
 import asyncio
-import re
 from dataclasses import dataclass, field, replace as dataclass_replace
 from time import monotonic
 from typing import Awaitable, Callable, Literal
 
 from .planner import PlanDecision, choose_action
+from .tool_policy import turn_policies
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,33 +213,6 @@ class CycleResult:
 
 
 
-def _search_terms(query: str) -> set[str]:
-    """Conservative language-independent anchors for same-turn search checks."""
-    words = re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", query.casefold())
-    terms: set[str] = set()
-    for word in words:
-        if re.fullmatch(r"[\u4e00-\u9fff]+", word):
-            terms.update(word[i:i+2] for i in range(len(word)-1))
-        elif len(word) >= 3:
-            terms.add(word)
-    return terms
-
-
-def _search_relation(previous: str, proposed: str) -> str:
-    """Detect near-repeat or unrelated query, without claiming full semantics."""
-    old, new = _search_terms(previous), _search_terms(proposed)
-    if not old or not new:
-        return "unknown"
-    common = len(old & new)
-    overlap = common / min(len(old), len(new))
-    similarity = common / len(old | new)
-    if similarity >= .72:
-        return "duplicate"
-    if overlap < .18:
-        return "topic_drift"
-    return "related"
-
-
 class AgentCycleEngine:
     """One logical turn. The event scheduler decides whether to create it.
 
@@ -272,7 +245,7 @@ class AgentCycleEngine:
         receipts: list[ToolReceipt] = []
         invoked: set[tuple[str, str]] = set()
         tools_used = 0
-        previous_searches: list[str] = []
+        policies = turn_policies()
         fallback = PlanDecision()
 
         def emit(event: str, round_no: int, detail: str = "") -> None:
@@ -319,17 +292,13 @@ class AgentCycleEngine:
                           else "wait_already_consumed" if plan.action == "wait" and action != "wait"
                           else "planner_selected")
                 return CycleResult(plan, action, tuple(receipts), round_no, reason)
-            if plan.tool_name == "web_search.search" and previous_searches:
-                query = (plan.tool_arguments or {}).get("query", "")
-                if isinstance(query, str):
-                    relations = [_search_relation(q, query) for q in previous_searches]
-                    if "duplicate" in relations:
-                        return finalize(plan, "duplicate_search", round_no)
-                    if "related" not in relations and "unknown" not in relations:
-                        return finalize(plan, "search_topic_drift", round_no)
+            policy = policies.get(plan.tool_name)
+            arguments = plan.tool_arguments or {}
+            if policy and (reason := policy.reject(arguments)):
+                return finalize(plan, reason, round_no)
             if tools_used >= self.max_tools or round_no >= self.max_rounds:
                 return finalize(plan, "budget_exhausted", round_no)
-            key = (plan.tool_name, repr(sorted((plan.tool_arguments or {}).items())))
+            key = (plan.tool_name, repr(sorted(arguments.items())))
             if key in invoked:
                 return finalize(plan, "duplicate_tool", round_no)
             invoked.add(key)
@@ -339,20 +308,16 @@ class AgentCycleEngine:
                 return finalize(plan, "total_timeout", round_no)
             emit("tool_start", round_no, plan.tool_name)
             receipt = await registry.invoke(
-                plan.tool_name, plan.tool_arguments or {},
+                plan.tool_name, arguments,
                 scope=scope, allow_mutation=allow_mutation,
                 timeout=min(tool_timeout, remaining),
             )
             receipts.append(receipt)
             emit("tool_end", round_no, f"{plan.tool_name}:{'success' if receipt.success else 'failure'}")
-            if plan.tool_name == "web_search.search":
-                # Emit the bounded receipt at execution time, rather than
-                # replaying all search results after the cycle completes.
-                emit("search_result", round_no, receipt.as_context())
-            if receipt.success and plan.tool_name == "web_search.search":
-                query = (plan.tool_arguments or {}).get("query", "")
-                if isinstance(query, str):
-                    previous_searches.append(query)
+            if policy:
+                emit(policy.event, round_no, receipt.as_context())
+                if receipt.success:
+                    policy.succeeded(arguments)
             # Failed tools do not trigger repeated retries or pretend success.
             if not receipt.success:
                 return finalize(plan, "tool_failed", round_no)

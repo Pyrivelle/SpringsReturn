@@ -4,21 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zhuangfy"
-version = "0.1.0"
-description = "Local desktop and QQ assistant with voice interaction"
+version = "0.5.0"
+description = "SpringsReturn conversation runtime and desktop host"
 readme = "README.md"
 requires-python = ">=3.12"
-dynamic = ["dependencies"]
-
-[project.optional-dependencies]
-# New memory-vector prototype. The existing Mem0 path remains unchanged.
-memory-vector = ["qdrant-client>=1.19.1,<2", "fastembed>=0.8,<1"]
+dynamic = ["optional-dependencies"]
 
 [project.scripts]
-zhuangfy = "zhuangfy.bootstrap:main"
+springsreturn = "zhuangfy.__main__:main"
+zhuangfy = "zhuangfy.__main__:main"
 
-[tool.setuptools.dynamic]
-dependencies = {file = ["SenseVoice/requirements.txt"]}
+[tool.setuptools.dynamic.optional-dependencies]
+memory-vector = {file = ["requirements-vector.txt"]}
+desktop = {file = ["SenseVoice/requirements.txt", "packages/memory-service/dependency.txt"]}
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -26,6 +24,12 @@ where = ["src"]
 [tool.setuptools.package-data]
 zhuangfy = ["py.typed"]
 
+[tool.setuptools.data-files]
+"share/springsreturn/resources/personas/zhuang_fangyi_v1" = [
+    "resources/personas/zhuang_fangyi_v1/prompt.md",
+    "resources/personas/zhuang_fangyi_v1/knowledge_v1.json",
+]
+
 [tool.pytest.ini_options]
-testpaths = ["tests", "SenseVoice"]
+testpaths = ["tests", "SenseVoice", "packages/memory-service/tests"]
 pythonpath = ["src", "SenseVoice"]

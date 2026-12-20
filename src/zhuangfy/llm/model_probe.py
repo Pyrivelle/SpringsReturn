@@ -8,6 +8,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
+from . import chatgpt_subscription as subscription
 from .model_registry import ProviderConnection, RegisteredModel
 from .providers import LlmSettings, ModelRequestError, chat
 from .routes import load_route_key
@@ -27,6 +28,11 @@ def probe_model(connection: ProviderConnection, model: RegisteredModel,
     model = model.validated()
     if model.provider_id != connection.id:
         raise ValueError("模型与供应商不匹配")
+    if connection.kind == subscription.PROVIDER:
+        started = time.monotonic()
+        answer = subscription.reply(model.model_id, [{"role": "user", "content": PROBE_PROMPT}],
+                                    timeout, reasoning_effort=model.reasoning_effort)
+        return ModelProbeResult(answer, time.monotonic() - started)
     key = load_route_key(model.id, connection.kind, connection.base_url)
     if not key and connection.kind != "custom":
         raise ValueError("这个供应商尚未配置 API Key；请先在“编辑厂商”中保存密钥")

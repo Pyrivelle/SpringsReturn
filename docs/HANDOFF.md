@@ -1,5 +1,51 @@
 # 开发交接快照
 
+## 2026-12-20 v0.5.0 源码整理
+
+`refactor/springsreturn-v0.5.0` 从 `main` 的 `f387b80` 分出，收录对话核心、桌面和 QQ 适配、工具插件、独立记忆包、测试及文档。PR #54 的实验引擎仍在独立分支。以下各节的分支、未提交改动和进程状态是当日记录。
+
+首次检出请按[源码安装](../README.md#从源码建立-windows-环境)建立环境，运行 `.\SpringsReturn.cmd check`。已有安装可[关联外部资源](architecture/v0.5.0.md#沿用现有安装)。发布源码不迁移本机数据，也不切换运行中的服务。
+
+从 Git 导出源码后，Python 3.12.8 离线回归通过 691 项及 95 个子测试，DSH 适配器通过 7 项。核心与记忆包均可构建 wheel。仅安装核心包的独立环境通过离线检查和两轮本地模拟对话。本次未连接真实 QQ 账号或调用在线模型。
+
+## 2026-12-15 v0.5.0 本机资源关联
+
+源码版支持[沿用现有安装](architecture/v0.5.0.md#沿用现有安装)。配置放在 Git 忽略的 `config/local_paths.json` 中，重启控制台后生效。通过路径引用引擎、角色资料、语音模型和示例。原有模型、QQ、认知和语音配置作为只读来源，保存的修改留在新目录。记忆接入复用已运行的原服务。不要通过复制其他账号的设置、调整到另一个在线端口或启动第二个桥接来绕过身份检查。
+
+全量 Python 回归 691 项及 95 个子测试通过，DSH 适配器 7 项通过。实机已验证中文示例识别、Qt 合成后送回 SenseVoice 转写、QQ 语音合成函数返回有效 WAV、记忆客户端授权与身份解析。原机器人专用 OneBot 端口在复查时尚未上线，未向真实 QQ 投递。账号上线后仍须由桥接核验登录身份。
+
+## 2026-12-15 SpringsReturn v0.5.0 本地重构
+
+使用单独工作目录，基于 main 的 `f387b80` 和原有工作树中的源码，包含独立记忆包。保留原检出与原运行服务。未复制本机凭据、账号、会话库、模型或录音，未切换线上 QQ。新目录没有远程仓库设置，源码改动保留在本地工作树中。
+
+入口改为根目录 `SpringsReturn.cmd`。默认打开桌面。`check` 运行离线自检，`chat` 使用已配置模型。阅读 [v0.5.0 架构与运行说明](architecture/v0.5.0.md) 了解共享轮次、回执、工具插件和定时任务。基础对话不需 Qt。完整产品的设备、子进程和定时轮询仍由 Qt 管理。
+
+默认 `python -m pytest -q` 覆盖核心、桌面、QQ 与独立记忆包，本地 683 项及 95 个子测试通过。Node 记忆适配器 7 项通过。仅安装核心 wheel 的环境通过两轮本机模拟模型测试。下一步可先验证 WebViewer 文字入口的会话隔离、断线及重复确认。真实账号与设备测试、旧数据迁移仍需单独安排。
+
+## 2026-11-22 DSH 写入确认及异常分类
+
+独立服务升级至 0.2.1、DSH Adapter 0.1.1：`update_memory` 可带稳定 request_id；事实、版本与幂等回执原子提交，新增受 update/Curation 权限约束的 update_status。旧不带 ID 的客户端仍兼容。DSH 工具通过持久 mutations 队列在后台发送和核对，前台超时返回 pending；action=status 可查 saved/rejected/unconfirmed，禁止把不确定结果当失败后另发 add。异常按参数、身份、权限、冲突、连接、超时、SQLite 繁忙和服务异常分类；后台只记录安全诊断字段，不注入聊天通知。已完成/拒绝/超期队列清除待发送正文。
+
+54 项针对性测试通过（独立 Python 28、Node 7、旧 HTTP 19），包括提交后丢失响应、重启核对、并发幂等、事务回滚、离线补录、权限及擦除。部署前已备份 DSH 服务库、outbox 和私有启动器；8779 服务增加回执表，原有事实通过授权回读。原先不确定的实际 add 没有重放；SpringsReturn 8769 和原库不切换。详细协议及状态见 `packages/memory-service/adapters/dsh/README.md`，验收见同目录 ACCEPTANCE。
+
+## 2026-11-21 类型记忆与 MasterTools
+
+新增 `type=conversation/diary/fact/event/all` 查询，以及事实/事件来源、进展和版本管理。日卡目录按 scope 配置，索引标题时保留原始 Markdown 文件。每日本地维护只生成重复/长期未更新建议，不自动改写事实或调用外部模型。详见独立包 `TYPED-KNOWLEDGE.md`。
+
+记忆管理页已合入用户指定的 MasterTools/Archive，复用 PyQt6 主题和卡片，顶栏新增「记忆」，上级目录 `Open-Memory.cmd` 可直接进入。公共表单继续复用独立包 manager.py，通过 Qt binding 参数支持 PyQt6/PySide6，禁止同进程混用。管理凭据与 DSH Adapter 分离，存储在私有配置中。
+
+DSH 使用独立记忆服务，迁移前已创建本地备份。SpringsReturn 仍使用原记忆服务。
+
+## 2026-11-21 DSH Adapter
+
+独立包新增 `adapters/dsh/`，先阅读其 README 和 ACCEPTANCE。实现实际已安装 DSH 0.2.1-rc.3 的 Session 事件、只读持久化补录、影子 pre-step、三个工具和 SQLite outbox；服务补充 v3 六个统一接口、专用 app/agent/Person 凭据、乐观版本修改和原有擦除联动。只有显式授权的身份可写入。未加载到日常 profile，未切换 SpringsReturn 服务，未修改原数据库，也未提交。两个原生 Session + 原生 JSONL 后端、真实 Cordis/ToolsService 组合测试已执行；浏览器双窗口和在线模型调用尚未实测。
+
+## 2026-11-21 独立记忆包与通用检索
+
+实现位于 `packages/memory-service/src/spring_memory`，阅读该目录 README。旧 `zhuangfy.memory.*` 导入通过模块别名兼容，关系方法由宿主子类提供，项目 Paths 仅在宿主启动入口解析；现有数据库位置不变。新增 HTTP Embedding Provider、800 字符/100 字符重叠的 Timeline 分块、FTS5/Qdrant 混合召回、持久化索引任务与租约/重试、`/v2/query`、`/v2/source` 和管理员索引重试接口。客户端仍是受信本地 Adapter 协议，尚未实现多应用令牌范围隔离或 DSH Adapter。
+
+验证：现有 `tests/unit` 347 项、Memory HTTP 集成 19 项、桌面/QQ/启动与记忆切换 95 项、独立包 11 项通过，共 472 项。独立 wheel 已构建并以隔离 Python 路径验证，不导入 SpringsReturn。已用只读打开的现有 SQLite 创建临时 backup，使用本地缓存模型经临时 HTTP 服务生成 512 维向量并验证分块索引。5 组抽查全部通过记忆→原话、原话→记忆、原话双路召回和提炼记忆召回。计数报告留在本机。真实数据库没有迁移、没有重启运行服务、没有调用外部整理模型，也没有提交或推送。切换前需安排服务停机及备份，防止两个进程同时占用 Qdrant Local。
+
 ## 2026-10-27 跨入口定时与桌面 Planner 工作区进展
 
 本轮工作区尚未提交或推送。定时库从 QQ 专用 v2 原位升级为 v4，保留旧行 ID、状态和上下文；新增通道、会话引用、可选经 Memory Core 验证的 PersonID 与待投递文本。Dashboard 中持续运行的 Qt 定时循环在窗口收起到托盘后仍检查到期任务；QQ 消息先持久化为 `ready`，WebSocket 重连后由原 QQ 通道发送并凭 OneBot ACK 标记送达。桌面文字与语音任务只投递到各自创建入口，到期弹出对应窗口，界面显示后才标记送达。完全退出应用时不会运行定时循环，未到期或已过期的 `pending` 会在下次启动处理。

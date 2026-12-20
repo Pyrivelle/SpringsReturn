@@ -6,10 +6,10 @@ from _package_bootstrap import ensure_src_path
 
 ensure_src_path()
 
+from zhuangfy import APP_NAME
 from zhuangfy.paths import Paths
 
 
-APP_NAME = "ZhuangFY"
 ICON_PATH = Paths.current().images_root / "zhuangfy.png"
 
 

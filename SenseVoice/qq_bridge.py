@@ -13,7 +13,6 @@ import sqlite3
 import sys
 import tempfile
 import time
-import urllib.request
 import uuid
 from collections import defaultdict, deque
 from contextlib import contextmanager
@@ -29,24 +28,31 @@ from turn_planner import PlannerSettings, TurnPlan, plan_turn
 from member_memory import MemberKey, MemberMemoryStore, REFLECT_AFTER_TURNS, reflect_member
 from fangyi_skill import guidance as fangyi_guidance
 from zhuangfy.persona.character_core_v2 import character_behavior, is_zhuangfangyi_prompt
-from zhuangfy.persona.knowledge_v1 import retrieve_character_knowledge, knowledge_context
 from zhuangfy.agent_v2.character_delivery import render_proactive_reply
+from zhuangfy.core.delivery import (
+    classify_delivery, mode_from_history, planner_delivery_note,
+    planner_may_voice, resolve_voice, voice_friendly)
+from zhuangfy.observability.decision_log import record as record_decision
 from gpt_sovits import load_settings as load_speech_settings
+from zhuangfy.speech.synthesis import GPTSoVITS, synthesize_wav
+from typing import Callable
 from qq_reply_formatter import format_qq_reply
 from emotion import EmotionState
 from llm import LlmSettings
 from zhuangfy.memory.client import MemoryChannel, MemoryClient
 from zhuangfy.agent_v2 import MessageDebouncer, from_qq_incoming
-from zhuangfy.agent_v2.planner import plan_turn_v2, plan_turn_v3, choose_action, PlanDecision
+from zhuangfy.agent_v2.planner import plan_turn_v2, plan_turn_v3, PlanDecision
 from zhuangfy.agent_v2.scheduled_tasks import (ScheduledTaskStore,
                                                parse_scheduled_intent, bounded_context)
-from zhuangfy.agent_v2.discovery import SkillDiscovery
+from zhuangfy.application.decision import TurnPolicy
+from zhuangfy.application.delivery import DeliveryProgress, DeliveryReceipt, commit_reply
+from zhuangfy.application.turn import TurnContext, TurnCoordinator, TurnInput, reply_guidance
 from zhuangfy.agent_v2.character_skill_tool import (
-    CharacterSkillSession, TOOL_NAME as CHARACTER_SKILL_TOOL, with_character_skill)
-from zhuangfy.agent_v2.memory_skill import create_turn_registry
+    CharacterSkillSession, TOOL_NAME as CHARACTER_SKILL_TOOL)
+from zhuangfy.application.capabilities import bind_turn_tools
 from zhuangfy.agent_v2.skill_access import SkillPrincipal
 from zhuangfy.agent_v2.web_search_access import restrict_web_search_for_qq
-from zhuangfy.agent_v2.runtime import AgentCycleEngine, AuthorizedToolRegistry, ToolBinding
+from zhuangfy.agent_v2.runtime import AuthorizedToolRegistry, ToolBinding
 from zhuangfy.agent_v2.scheduler import UnifiedTurnScheduler, SchedulerConfig
 from zhuangfy.agent_v2.turn_trigger import TurnEvent
 from zhuangfy.agent_v2.focus_runtime import QqFocusRuntime
@@ -67,11 +73,22 @@ SETTINGS_FILE = ROOT / "qq_settings.json"
 LOCK_FILE = ROOT / ".qq_bridge.lock"
 IDENTITY_FILE = ROOT / "qq_identity.json"
 PROJECT_DATA = Paths.current().project_data_root
-CODE_ROOT = Paths.current().legacy_root
+SKILLS_ROOT = Paths.current().skills_root
 CQ_CODE = re.compile(r"\[CQ:[^\]]+\]")
 CQ_AT = re.compile(r"\[CQ:at,qq=(\d+)(?:,[^\]]*)?\]")
 CQ_IMAGE = re.compile(r"\[CQ:image(?:,([^\]]*))?\]")
 IMAGE_ONLY_PROMPT = "（发来一张图，没说话）"
+# Group turns that were not an explicit call carry a note telling the Planner it
+# may decline. A name match is a hint, not an instruction to speak.
+GROUP_PARTICIPATION_NOTES = {
+    "named": (
+        "群聊：消息里提到你的名字，可能是在叫你，也可能只是在讨论你或引用你的话。"
+        "若是在跟别人聊你、复述你说过的话，或者你插话会打断他们，就 stop；"
+        "只有确实被问到你、或接一句明显更自然时才回复。"),
+    "ambient": (
+        "群聊：没有人点名你。这句话与你无关，或插进去会打断别人时，就 stop。"
+        "只有当它顺着刚才的对话、你能自然地接上一句时才回复，宁可少说。"),
+}
 VISION_PROMPT = (
     "你是独立的图片观察模块，不是聊天发送者，也不扮演图片中的人物。"
     "请把图片转换成供聊天模型参考的第三人称资料，固定三行输出："
@@ -109,14 +126,19 @@ class QqSettings:
     private_max_replies_per_hour: int = 30
     group_max_replies_per_hour: int = 8
     quiet_seconds: float = 1.2
-    voice_private_ids: frozenset[int] = frozenset()
-    voice_group_ids: frozenset[int] = frozenset()  # explicit @ request only
+    private_voice_enabled: bool = True
+    group_voice_enabled: bool = True
     initial_l0_private_ids: frozenset[int] = frozenset()
     private_max_reply_parts: int = 3
     message_debounce_mode: str = "off"  # optional V2; preserve legacy by default
     passive_group_ids: frozenset[int] = frozenset()  # explicit group opt-in
-    group_trigger_keywords: tuple[str, ...] = ("庄方宜", "小庄")
+    group_trigger_keywords: tuple[str, ...] = ("庄方宜", "小庄", "方宜", "庄天师", "天师")
     group_reply_frequency: float = 0.45
+    # Explicit opt-in: groups where an unaddressed message may still be
+    # considered (question / recent conversation with the bot). Admission is
+    # still probabilistic and the Planner may decline with stop.
+    group_ambient_ids: frozenset[int] = frozenset()
+    group_inertia_seconds: float = 180.0
     focus_mode: str = "off"  # off / shadow / active
     focus_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
     focus_checkpoint_enabled: bool = False
@@ -124,6 +146,7 @@ class QqSettings:
 
     @classmethod
     def load(cls, path: Path = SETTINGS_FILE) -> "QqSettings":
+        path = Paths.current().settings_source(path)
         if not path.is_file():
             raise FileNotFoundError(f"请先从 qq_settings.example.json 创建 {path.name}，填写允许回复的 QQ 号")
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -208,22 +231,29 @@ class QqSettings:
                 used_sessions.add(member)
             used_names.add(name)
             focus_groups.append((name, tuple(members)))
-        voice_ids = _ids(raw.get("voice_private_ids", []))
-        if not voice_ids.issubset(private_ids):
-            raise ValueError("QQ 语音回复账号必须包含在私聊白名单内")
-        voice_group_ids = _ids(raw.get("voice_group_ids", []))
-        if not voice_group_ids.issubset(groups):
-            raise ValueError("QQ 群语音群号必须包含在群聊白名单内")
+        private_voice_enabled = raw.get("private_voice_enabled", True)
+        group_voice_enabled = raw.get("group_voice_enabled", True)
+        if type(private_voice_enabled) is not bool or type(group_voice_enabled) is not bool:
+            raise ValueError("语音回复开关必须是布尔值")
         l0_ids = _ids(raw.get("initial_l0_private_ids", []))
         if not l0_ids.issubset(private_ids):
             raise ValueError("初识 L0 账号必须包含在私聊白名单内")
+        ambient_ids = _ids(raw.get("group_ambient_ids", []))
+        if not ambient_ids.issubset(groups):
+            raise ValueError("group_ambient_ids 必须属于群白名单")
+        inertia = raw.get("group_inertia_seconds", 180.0)
+        if type(inertia) not in (float, int) or not math.isfinite(inertia) or not 0 <= inertia <= 900:
+            raise ValueError("group_inertia_seconds 必须在 0 到 900 秒之间")
         return cls(url, private_ids, groups,
-                   voice_private_ids=voice_ids, voice_group_ids=voice_group_ids,
+                   private_voice_enabled=private_voice_enabled,
+                   group_voice_enabled=group_voice_enabled,
                    initial_l0_private_ids=l0_ids,
                    allow_all_private=allow_all_private,
                    message_debounce_mode=mode,
                    passive_group_ids=passive_ids, group_reply_frequency=float(frequency),
                    group_trigger_keywords=trigger_keywords,
+                   group_ambient_ids=ambient_ids,
+                   group_inertia_seconds=float(inertia),
                    focus_mode=focus_mode, focus_groups=tuple(focus_groups),
                    focus_checkpoint_enabled=checkpoint_enabled,
                    focus_checkpoint_account=checkpoint_account, **values)
@@ -239,8 +269,8 @@ def starting_relationship_tier(settings: QqSettings, kind: str, user_id: int) ->
 
 MAX_VOICE_CHARS = 160
 MAX_VOICE_BYTES = 12_000_000
-VOICE_REQUEST = re.compile(r"(?:用|发|来|继续用).{0,8}语音(?:回复|回答|说|聊|来)?|语音.{0,5}(?:回复|说|晚安)")
-TEXT_REQUEST = re.compile(r"(?:用|发|改用|只用).{0,8}文字(?:回复|回答|说)?|(?:不要|别|停止).{0,4}语音")
+# Delivery wording ("用语音"/"别发语音") is parsed by zhuangfy.core.delivery.
+# The patterns here only recognise stage cues the model may put in its reply.
 VOICE_STAGE_CUE = re.compile(
     r"(?:我|她|这就|现在)?(?:给你)?发(?:一条|个)?语音(?:了|吧|给你)?"
     r"|(?:用语音|语音)(?:回复|说)"
@@ -268,44 +298,59 @@ def spoken_reply(text: str) -> str:
 
 
 def wants_voice(history: list[dict[str, str]], message: str) -> bool:
-    """Remember the user's latest explicit delivery preference within six turns."""
-    for text in [message] + [entry.get("content", "") for entry in reversed(history[-12:])
-                             if entry.get("role") == "user"]:
-        if TEXT_REQUEST.search(text):
-            return False
-        if VOICE_REQUEST.search(text):
-            return True
-    return False
+    """Compatibility shim over zhuangfy.core.delivery.
+
+    A one-off "用语音说" applies to its own turn only; only a standing request
+    ("以后都用语音") persists. Callers that need the decision reason should use
+    classify_delivery()/resolve_voice() directly.
+    """
+    preference = classify_delivery(message)
+    if preference.request != "none":
+        return preference.request == "voice"
+    return mode_from_history(history) == "voice"
 
 
 def synthesize_qq_voice(text: str) -> bytes:
     """Generate a short WAV with the same saved local voice as the desktop UI."""
-    settings = load_speech_settings()
-    if settings.engine != "gpt_sovits":
-        raise ValueError("尚未启用本地 GPT-SoVITS 语音")
-    request = urllib.request.Request(
-        settings.endpoint.rstrip("/") + "/tts",
-        data=json.dumps(settings.payload(text), ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(request, timeout=60) as response:
-        if response.headers.get("Content-Length") and int(response.headers["Content-Length"]) > MAX_VOICE_BYTES:
-            raise ValueError("生成的语音文件过大")
-        audio = response.read(MAX_VOICE_BYTES + 1)
-    if len(audio) > MAX_VOICE_BYTES or not (audio.startswith(b"RIFF") and audio[8:12] == b"WAVE"):
-        raise ValueError("本地语音服务未返回有效 WAV")
-    return audio
+    return synthesize_wav(GPTSoVITS(load_speech_settings()), text, limit=MAX_VOICE_BYTES)
 
 
-def load_snowluma_token() -> str:
+def load_snowluma_token(ws_url: str | None = None) -> str:
     """Reuse the ignored local env file without ever printing the token."""
-    path = ROOT / ".env.local"
+    local = ROOT / ".env.local"
+    path = Paths.current().secret_source(local, "SNOWLUMA_ACCESS_TOKEN")
     if not path.is_file():
         return ""
-    for line in path.read_text(encoding="utf-8").splitlines():
+    if path != local:
+        try:
+            configured = QqSettings.load(path.parent / "qq_settings.json")
+            if (ws_url or QqSettings.load().ws_url) != configured.ws_url:
+                return ""
+        except (OSError, TypeError, ValueError):
+            return ""
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         name, separator, value = line.partition("=")
         if separator and name.strip() == "SNOWLUMA_ACCESS_TOKEN":
             return value.strip().strip('"').strip("'")
     return ""
+
+
+def verified_login(login: dict) -> int:
+    """Reject another logged-in account before draining queued OneBot events."""
+    raw = login.get("user_id")
+    if type(raw) not in (int, str) or not str(raw).isdecimal() or int(raw) <= 0:
+        raise ValueError("OneBot 未返回有效的机器人身份")
+    actual = int(raw)
+    previous = Paths.current().linked_settings
+    if previous:
+        try:
+            identity = json.loads((previous / "qq_identity.json").read_text(encoding="utf-8-sig"))
+            expected = identity.get("bot_id") if isinstance(identity, dict) else None
+        except (OSError, ValueError):
+            expected = None
+        if type(expected) is not int or expected != actual:
+            raise ValueError("当前 QQ 账号与关联配置的机器人身份不符，未接收消息")
+    return actual
 
 
 def load_search_allowed_qq() -> str:
@@ -327,7 +372,9 @@ def load_search_allowed_qq() -> str:
 @contextmanager
 def single_instance():
     """Prevent the standalone launcher and dashboard from replying twice."""
-    with LOCK_FILE.open("r+b" if LOCK_FILE.exists() else "w+b") as handle:
+    previous = Paths.current().linked_settings
+    lock = previous / LOCK_FILE.name if previous is not None else LOCK_FILE
+    with lock.open("a+b") as handle:
         handle.seek(0, os.SEEK_END)
         if handle.tell() == 0:
             handle.write(b"0")
@@ -363,6 +410,7 @@ class Incoming:
     directed: bool = True  # group @; private always direct
     nickname: str = ""  # Display only; never an identity or merge key.
     archive_text: str = ""  # Full group text; model-facing text remains bounded.
+    reply_to: str = ""  # Quoted OneBot message id, never trusted as identity.
 
     @property
     def scope(self) -> str:
@@ -390,6 +438,7 @@ def parse_message(event: dict, bot_id: int, settings: QqSettings) -> Incoming | 
         return None
     message = event.get("message", event.get("raw_message", ""))
     mentioned = False
+    reply_to = ""
     image = None
     image_count = 0
     if isinstance(message, list):
@@ -398,6 +447,10 @@ def parse_message(event: dict, bot_id: int, settings: QqSettings) -> Incoming | 
             if not isinstance(segment, dict):
                 continue
             data = segment.get("data") or {}
+            if segment.get("type") == "reply" and isinstance(data, dict):
+                # Quoted message id only: the quoted author is not an identity.
+                reply_to = str(data.get("id") or "")[:64]
+                continue
             if segment.get("type") == "at" and isinstance(data, dict) and str(data.get("qq")) == str(bot_id):
                 mentioned = True
             elif segment.get("type") == "at" and isinstance(data, dict):
@@ -426,6 +479,9 @@ def parse_message(event: dict, bot_id: int, settings: QqSettings) -> Incoming | 
         text = "".join(texts).strip()
     elif isinstance(message, str):
         mentioned = str(bot_id) in CQ_AT.findall(message)
+        reply_match = re.search(r"\[CQ:reply,id=([^\]]+)\]", message)
+        if reply_match:
+            reply_to = reply_match.group(1)[:64]
         for fields in CQ_IMAGE.findall(message):
             values = dict(part.split("=", 1) for part in fields.split(",") if "=" in part)
             file = html.unescape(values.get("file", ""))[:2048]
@@ -456,7 +512,7 @@ def parse_message(event: dict, bot_id: int, settings: QqSettings) -> Incoming | 
     return Incoming(kind, user_id, group_id, str(event.get("message_id", "")),
                     text[:1500] or IMAGE_ONLY_PROMPT, image, image_count,
                     directed=kind == "private" or mentioned, nickname=nickname,
-                    archive_text=text if kind == "group" else "")
+                    archive_text=text if kind == "group" else "", reply_to=reply_to)
 
 
 def group_speaker(incoming: Incoming) -> str:
@@ -511,13 +567,12 @@ class PartialReply:
     user_text: str
     canonical_reply: str
     parts: tuple[str, ...]
-    delivered: int
+    progress: DeliveryProgress
     emotion: EmotionState
     settings: LlmSettings
     api_key: str
     member_key: MemberKey | None
     turn_id: str
-    uncertain: bool = False
     voice: bool = False
     memory_ref: dict | None = None
     evidence_scope: str = ""
@@ -528,6 +583,10 @@ class PartialReply:
     meaning_hash: str = ""
     meaning_text: str = ""
     meaning_source_message_id: str = ""
+
+    @property
+    def delivered(self) -> int:
+        return self.progress.confirmed
 
 
 @dataclass
@@ -554,8 +613,10 @@ class Conversation:
 
 
 class QqBridge:
-    def __init__(self, settings: QqSettings) -> None:
+    def __init__(self, settings: QqSettings, *,
+                 synthesize: Callable[[str], bytes] | None = None) -> None:
         self.settings = settings
+        self.synthesize = synthesize
         self._group_test_dir = None
         self.group_timeline = None
         if settings.allowed_group_ids:
@@ -571,6 +632,9 @@ class QqBridge:
         self.pending_actions: dict[str, asyncio.Future] = {}
         self.early_events: list[dict] = []
         self.conversations: dict[str, Conversation] = {}
+        # Message ids the bot itself sent. A quoted reply to one of these is a
+        # hard call: it does not depend on name matching or a probability gate.
+        self.bot_message_ids: deque[str] = deque(maxlen=200)
         self.seen: dict[str, float] = {}
         self.limiter = ReplyLimiter(settings)
         self.turn_scheduler = UnifiedTurnScheduler(
@@ -591,7 +655,7 @@ class QqBridge:
         self.scheduled_store = (ScheduledTaskStore(PROJECT_DATA / "scheduled_tasks.sqlite3")
                                 if self.planner_settings.scheduled_tasks_enabled else None)
         self.tool_registry, self.skill_manager = build_skill_runtime(
-            CODE_ROOT / "skills", ROOT / "skills_settings.json",
+            SKILLS_ROOT, ROOT / "skills_settings.json",
             activate=(self.planner_settings.agent_v2_enabled
                       and self.planner_settings.agent_v2_tools_enabled))
         for status in self.skill_manager.statuses:
@@ -599,10 +663,6 @@ class QqBridge:
                 log_event("技能", "加载失败", f"{status.id} · {status.error}")
             elif status.loaded:
                 log_event("技能", "已启用", f"{status.id} · {', '.join(status.tools)}")
-        if not settings.voice_private_ids.issubset(settings.allowed_private_ids):
-            raise ValueError("QQ 语音回复账号必须包含在私聊白名单内")
-        if not settings.voice_group_ids.issubset(settings.allowed_group_ids):
-            raise ValueError("QQ 群语音群号必须包含在群聊白名单内")
         if not self.planner_settings.persist_private_ids.issubset(settings.allowed_private_ids):
             raise ValueError("可持久化账号必须包含在 QQ 私聊白名单内")
         self.context_store = (DialogueStore(ROOT / "conversation_data" / "qq_context.sqlite3")
@@ -774,6 +834,28 @@ class QqBridge:
                 log_event("记忆", "群友采集待重试", type(error).__name__)
                 await asyncio.sleep(30)
 
+    def _ambient_candidate(self, state: "Conversation", incoming: Incoming,
+                           now: float) -> bool:
+        """Cheap pre-filter before the probabilistic group gate.
+
+        Only two shapes are worth a Planner look when nobody addressed her: a
+        question, or a message that continues a conversation she just had.
+        Everything else stays observed-only, which keeps both cost and noise
+        down.
+        """
+        if incoming.group_id not in self.settings.group_ambient_ids:
+            return False
+        text = incoming.text.strip()
+        if not text or text.startswith("[消息类型") or text == IMAGE_ONLY_PROMPT:
+            return False
+        if "?" in text or "？" in text:
+            return True
+        window = self.settings.group_inertia_seconds
+        if window <= 0:
+            return False
+        last_bot = next((at for at, bot in reversed(state.group_activity) if bot), None)
+        return last_bot is not None and now - last_bot <= window
+
     def accept(self, event: dict) -> bool:
         incoming = parse_message(event, self.bot_id, self.settings)
         if incoming is None:
@@ -819,14 +901,32 @@ class QqBridge:
             self.conversations[identity_scope] = state
         if incoming.kind == "group":
             state.group_activity.append((now, False))
+            if incoming.reply_to and incoming.reply_to in self.bot_message_ids:
+                # Quoting the bot's own message is an explicit call, stronger
+                # than a name match; no probability gate applies.
+                incoming = replace(incoming, directed=True)
             keyword_trigger = (incoming.group_id in self.settings.passive_group_ids
+                               and not incoming.directed
                                and any(word in incoming.text
                                        for word in self.settings.group_trigger_keywords))
-            if not incoming.directed and not keyword_trigger:
+            ambient_candidate = (not incoming.directed and not keyword_trigger
+                                 and self._ambient_candidate(state, incoming, now))
+            if not incoming.directed and not keyword_trigger and not ambient_candidate:
                 # Observe public messages as bounded, in-process context.
                 # They cannot start a Planner turn or enter private memory.
                 state.group_recent.append((now, group_message_line(incoming, limit=400)))
                 return True
+            # A name match only earns a look, not a reply: the Planner judges
+            # whether the speaker is addressing her or just talking about her.
+            admission = ("@或回复" if incoming.directed
+                         else "提到名字" if keyword_trigger else "在场")
+            log_event("QQ", "群准入",
+                      f"{incoming.scope} · {admission} · {incoming.text[:120]}")
+            record_decision("group_admission", scope=incoming.scope,
+                            reason=admission, sender=incoming.user_id,
+                            length=len(incoming.text),
+                            quoted=int(bool(incoming.reply_to)),
+                            image=int(incoming.image is not None))
             # A group is one shared conversation, but each sender gets a
             # separate candidate turn. Never merge another person's @ into
             # the current speaker's reply target.
@@ -921,9 +1021,20 @@ class QqBridge:
             # group batches. Legacy mode keeps the original behavior.
             batch_events = list(state.pending_event_ids)
             batch_directed = state.pending_directed or state.incoming.directed
+            # A name match earns a Planner look but not an automatic reply: the
+            # Planner decides whether the speaker is addressing her. Ambient
+            # (unaddressed) messages only reach the Planner through the
+            # probabilistic gate, and only for opted-in groups.
+            group_named = (state.incoming.kind == "group" and not batch_directed
+                           and any(word in state.incoming.text
+                                   for word in self.settings.group_trigger_keywords))
+            group_ambient = (state.incoming.kind == "group" and not batch_directed
+                             and not group_named
+                             and state.incoming.group_id in self.settings.group_ambient_ids)
             bypass_gate = command in {
                 "/continue", "/discard", "/retry", "/forget_me", "/删除我的记忆"
-            } or state.planner_waits > 0 or state.incoming.kind == "group"
+            } or state.planner_waits > 0 or group_named or (
+                state.incoming.kind == "group" and not group_ambient)
             if self.planner_settings.agent_v2_enabled and not bypass_gate:
                 session = (f"qq:{self.bot_id}:group:{state.incoming.group_id}"
                            if state.incoming.kind == "group"
@@ -962,10 +1073,30 @@ class QqBridge:
                     state.pending_images.clear()
                     state.pending_event_ids.clear()
                     state.pending_directed = False
+                    if group_ambient:
+                        log_event("QQ", "群准入",
+                                  f"{session} · 概率静默 · score={gate.score:.2f}"
+                                  f" · 阈值={gate.threshold:.2f}")
+                        record_decision("group_gate", scope=session, admitted=0,
+                                        score=round(gate.score, 3),
+                                        threshold=round(gate.threshold, 3),
+                                        reason=gate.reason)
                     log_event("QQ", "调度V2", f"{session} · {gate.reason} · 未调用LLM")
                     continue
+                if group_ambient:
+                    log_event("QQ", "群准入",
+                              f"{session} · 概率放行 · score={gate.score:.2f}"
+                              f" · 阈值={gate.threshold:.2f}")
+                    record_decision("group_gate", scope=session, admitted=1,
+                                    score=round(gate.score, 3),
+                                    threshold=round(gate.threshold, 3),
+                                    reason=gate.reason)
                 log_event("QQ", "调度V2", f"{session} · {gate.reason} · 进入Planner")
 
+            group_entry = ""
+            if state.incoming.kind == "group":
+                group_entry = ("addressed" if batch_directed
+                               else "named" if group_named else "ambient")
             # A continuation of an already accepted logical reply must not
             # consume a NEW hourly quota slot. Erase/discard are never blocked
             # by reply quota, though their confirmation can still be rate-limited.
@@ -1069,13 +1200,7 @@ class QqBridge:
                     partial = state.partial_replies[0]
                     set_current_turn(partial.turn_id, "QQ")
                     try:
-                        sent, uncertain = await self._send_reply_parts(
-                            current, partial.parts[partial.delivered:],
-                            voice=partial.voice and partial.delivered == 0,
-                            continuation=partial.delivered > 0)
-                        partial.delivered += sent
-                        partial.uncertain = uncertain
-                        if partial.delivered == len(partial.parts):
+                        if await self._deliver_remaining(current, partial):
                             await self._finish_reply(state, current, partial)
                         else:
                             log_event("QQ", "补发未完成",
@@ -1272,24 +1397,38 @@ class QqBridge:
                     if not can_attempt_stage("reply", settings, key):
                         raise RuntimeError("回复阶段没有可用的模型服务，请检查 API 候选及密钥")
                     private_voice_allowed = (image_ref is None and current.kind == "private"
-                                             and current.user_id in self.settings.voice_private_ids)
-                    group_voice_requested = (image_ref is None and current.kind == "group"
-                                             and directed
-                                             and current.group_id in self.settings.voice_group_ids
-                                             and wants_voice([], message))
-                    voice_allowed = private_voice_allowed or group_voice_requested
-                    voice_preferred = (wants_voice(state.context.history, message)
-                                       if private_voice_allowed else group_voice_requested)
+                                             and self.settings.private_voice_enabled)
+                    group_voice_allowed = (image_ref is None and current.kind == "group"
+                                           and self.settings.group_voice_enabled)
+                    voice_capability = private_voice_allowed or group_voice_allowed
+                    # Who wants what: an explicit instruction this turn beats
+                    # everything; a standing "以后都用语音" beats the Planner;
+                    # otherwise the Planner may propose. A group member's
+                    # preference must not leak to the next speaker, so only
+                    # private chats read a standing mode from history.
+                    delivery_pref = classify_delivery(message)
+                    delivery_mode = (mode_from_history(state.context.history)
+                                     if private_voice_allowed else "none")
+                    # Experiment switch: when on, only channel capability
+                    # constrains the Planner. Both the strict and the actual
+                    # decision are logged so the week can be compared.
+                    owns_delivery = self.planner_settings.planner_owns_delivery
+                    voice_allowed = planner_may_voice(voice_capability, delivery_pref,
+                                                      delivery_mode, owns=owns_delivery)
+                    voice_note = planner_delivery_note(voice_capability, delivery_pref,
+                                                       delivery_mode, owns=owns_delivery)
+                    voice_expected = voice_allowed and (
+                        delivery_pref.request == "voice"
+                        or (delivery_pref.request != "text"
+                            and delivery_mode == "voice"))
                     settings = replace(settings, memory_enabled=False,
-                                       system_prompt=settings.system_prompt + "\n你现在通过 QQ 聊天。简短回应当前发消息的人；不要把其他 QQ 用户当作桌面主人的长期记忆来源。"
-                                       "你始终以庄方宜的身份和语气说话，有自己的判断和情绪；不要把自己描述成工具、助手或通用 AI，也不要主动解释人设来源。"
-                                       "被认真追问是不是 AI 时可以坦白，但不要用这种自我说明代替对话。"
+                                       system_prompt=settings.system_prompt + "\n你现在通过 QQ 聊天，简短回应当前发消息的人；"
+                                       "不要把其他 QQ 用户当作桌面主人的长期记忆来源。"
+                                       "你始终以庄方宜的身份和语气说话，有自己的判断和情绪；"
+                                       "不要把自己描述成工具、助手或通用 AI，也不要主动解释人设来源。"
                                        + ("\n本轮已配置真实的本地语音合成和 QQ 语音发送能力。"
-                                          "是否发送由程序在生成对白后决定；不要声称此渠道无法发语音，也不要声称已经发送。"
-                                          if voice_allowed else "")
-                                       + "\n只输出准备发送给对方的对白；不要用（语气……）、（轻声）、（动作……）或其他括号写表演、神情、心理和镜头旁白。"
-                                       "平常闲聊使用自然中文，不使用多余 Markdown 双空格、标题或加粗。"
-                                       "回答长一些时可以自然分段，不必用空行制造视觉间距。代码、链接或步骤等技术内容可保留必要格式。")
+                                          "是否发送由程序在生成对白后决定，不要声称已经发送。"
+                                          if voice_allowed else ""))
                     from zhuangfy.image_meaning import ImageMeaningStore, explicit_image_meaning
                     image_meaning_store = None
                     image_meaning_scope = (f"qq:{self.bot_id}:group:{current.group_id}"
@@ -1387,6 +1526,12 @@ class QqBridge:
                         planner_context_notes = (
                             f"宿主已等待续发 {completed_wait} 秒，现在应处理合并后的消息；"
                             + "本轮不要再次申请 wait。\n" + planner_context_notes)
+                    turn = TurnCoordinator(
+                        TurnInput.capture(turn_id, message, state.context.history),
+                        TurnContext("qq_group" if current.kind == "group" else "qq_private",
+                                    relation_tier, relation_hint, visual_context, recent_group_context,
+                                    relationship_enabled=self.planner_settings.relationship_behavior_r1_enabled,
+                                    character_enabled=self.planner_settings.character_core_v2_enabled))
                     skill_session = CharacterSkillSession()
                     skill_tool_available = False
                     if self.planner_settings.agent_v2_enabled:
@@ -1396,98 +1541,55 @@ class QqBridge:
                                              (current.kind == "private" and
                                               self.planner_settings.agent_v2_allow_silence_private))
                             tools_enabled = self.planner_settings.agent_v2_tools_enabled
-                            # A fresh, turn-scoped tool registry captures ONLY the
-                            # verified sender of this particular incoming message.
-                            # Never bind a principal to self.tool_registry: other
-                            # QQ users can be processed by the same bridge.
-                            turn_registry = self.tool_registry
-                            if (tools_enabled and self.planner_settings.agent_v3_enabled
-                                    and memory_claim is not None
-                                    and memory_ref is not None and current.kind == "private"
-                                    and self.memory_client is not None):
-                                turn_registry = create_turn_registry(
-                                    self.tool_registry,
-                                    memory_client=self.memory_client,
-                                    principal=SkillPrincipal.verified_qq_private(
-                                        bot_id=self.bot_id, user_id=current.user_id),
-                                    memory_capture_verified=True)
+                            # Billed search permissions remain specific to verified QQ pairs.
+                            principal = (SkillPrincipal.verified_qq_private(
+                                bot_id=self.bot_id, user_id=current.user_id)
+                                if current.kind == "private" and self.bot_id > 0 else None)
+                            base = self.tool_registry
                             if tools_enabled:
-                                # Plugin installation is NOT authorization for
-                                # an external paid API. Only exact QQ bot/user
-                                # pairs from trusted admin env may see this tool.
-                                principal = (SkillPrincipal.verified_qq_private(
-                                    bot_id=self.bot_id, user_id=current.user_id)
-                                    if current.kind == "private" and self.bot_id > 0
-                                    else None)
-                                turn_registry = restrict_web_search_for_qq(
-                                    turn_registry, principal=principal,
-                                    allowed_pairs=load_search_allowed_qq())
-                                if self.planner_settings.agent_v3_enabled:
-                                    turn_registry = with_character_skill(
-                                        turn_registry, system_prompt=settings.system_prompt,
-                                        enabled=self.planner_settings.character_knowledge_v1_enabled,
-                                        session=skill_session)
-                            names = (turn_registry.public_names(scope=current.kind)
-                                     if tools_enabled else ())
-                            if tools_enabled and self.planner_settings.agent_v3_enabled:
-                                # No external retrieval and no loading disabled skills.
-                                # Expose only core tools and strongly matched, enabled
-                                # deferred skills; the executor rechecks scope/schema.
-                                discovery = SkillDiscovery(turn_registry).select(
-                                    message, scope=current.kind, allow_mutation=False)
-                                names = discovery.names
-                                skill_tool_available = CHARACTER_SKILL_TOOL in names
-                                log_event("技能", "按需发现",
-                                          f"{current.scope} · Core={len(discovery.core_names)} "
-                                          f"· Deferred={len(discovery.deferred_names)}")
-                            if tools_enabled and names:
-                                # The tool results are passed back as untrusted context.
-                                # The model cannot register capabilities or mutate devices.
-                                async def _next_plan(receipts):
-                                    feedback = "\n".join(item.as_context() for item in receipts)[:1200]
-                                    return await asyncio.to_thread(
-                                        (plan_turn_v3 if self.planner_settings.agent_v3_enabled else plan_turn_v2),
-                                        settings, key, state.context.history, message,
-                                        allow_voice=allow_voice, visual_context=visual_context,
-                                        trace_id=turn_id, tool_feedback=feedback,
-                                        skill_context=skill_session.context(),
-                                        group_context=recent_group_context,
-                                        available_tools=names,
-                                        tool_catalog=turn_registry.prompt_catalog(
-                                            scope=current.kind, names=names),
-                                        character_core_v2=self.planner_settings.character_core_v2_enabled,
-                                        character_channel="qq_group" if current.kind == "group" else "qq_private",
-                                        relationship_behavior_r1=self.planner_settings.relationship_behavior_r1_enabled,
-                                        relationship_tier=relation_tier,
-                                        relationship_hint=relation_hint,
-                                        trusted_context_notes=planner_context_notes)
-                                def _agent_event(event: str, round_no: int, detail: str) -> None:
-                                    # The event is emitted during execution, not after the cycle.
-                                    # Never log tool args, query text, or keys here.
-                                    labels = {
-                                        "plan": "Planner决策",
-                                        "action": "行为确定",
-                                        "tool_start": "工具开始",
-                                        "tool_end": "工具结束",
-                                        "search_result": "联网搜索结果",
-                                        "finalize": "循环结束",
-                                    }
-                                    log_event("Agent", labels.get(event, event),
-                                              f"{current.scope} · P{round_no} · {detail}")
+                                base = restrict_web_search_for_qq(
+                                    base, principal=principal, allowed_pairs=load_search_allowed_qq())
+                            policy = TurnPolicy(
+                                current.kind, allow_silence=allow_silence,
+                                allow_wait=not (state.planner_waits or image_ref is not None
+                                                or current.kind == "group"),
+                                allow_tools=tools_enabled,
+                                max_rounds=self.planner_settings.agent_v2_max_rounds,
+                                max_tools=self.planner_settings.agent_v2_max_tools)
+                            turn_registry = bind_turn_tools(
+                                base, policy, v3=self.planner_settings.agent_v3_enabled,
+                                principal=principal, memory_client=self.memory_client,
+                                capture_verified=memory_claim is not None and memory_ref is not None,
+                                character_session=skill_session, system_prompt=settings.system_prompt,
+                                character_enabled=self.planner_settings.character_knowledge_v1_enabled)
+                            selected = turn.select_tools(
+                                turn_registry, policy, discover=self.planner_settings.agent_v3_enabled)
+                            skill_tool_available = selected.available(CHARACTER_SKILL_TOOL, scope=current.kind)
 
-                                result = await AgentCycleEngine(
-                                    max_rounds=self.planner_settings.agent_v2_max_rounds,
-                                    max_tools=self.planner_settings.agent_v2_max_tools,
-                                    total_timeout=90.0,
-                                ).run(_next_plan, scope=current.kind,
-                                      registry=turn_registry,
-                                      allow_tools=True, allow_mutation=False,
-                                      allow_silence=allow_silence,
-                                      already_waited=(bool(state.planner_waits) or image_ref is not None
-                                                      or current.kind == "group"),
-                                      on_event=_agent_event)
-                                plan, action = result.plan, result.action
-                                tool_feedback = result.tool_feedback()
+                            def _agent_event(event: str, round_no: int, detail: str) -> None:
+                                # The event is emitted during execution, not after the cycle.
+                                # Never log tool args, query text, or keys here.
+                                labels = {
+                                    "plan": "Planner决策",
+                                    "action": "行为确定",
+                                    "tool_start": "工具开始",
+                                    "tool_end": "工具结束",
+                                    "search_result": "联网搜索结果",
+                                    "finalize": "循环结束",
+                                }
+                                log_event("Agent", labels.get(event, event),
+                                          f"{current.scope} · P{round_no} · {detail}")
+
+                            result = await turn.decide(
+                                plan_turn_v3 if self.planner_settings.agent_v3_enabled else plan_turn_v2,
+                                settings, key, selected, policy, skill_context=skill_session.context,
+                                trusted_notes=planner_context_notes, allow_voice=allow_voice,
+                                delivery_note=voice_note,
+                                participation_note=GROUP_PARTICIPATION_NOTES.get(group_entry, ""),
+                                on_event=_agent_event)
+                            plan, action = result.plan, result.action
+                            tool_feedback = result.tool_feedback()
+                            if selected.public_names(scope=current.kind):
                                 for search_number, receipt in enumerate(
                                     (item for item in result.receipts
                                      if item.name == "web_search.search"), start=1
@@ -1498,23 +1600,6 @@ class QqBridge:
                                               f"{receipt.summary}")
                                 log_event("QQ", "工具循环V2",
                                           f"{current.scope} · 轮数={result.rounds} · 工具={len(result.receipts)} · 结果={result.reason or '完成'}")
-                            else:
-                                plan = await asyncio.to_thread(
-                                    (plan_turn_v3 if self.planner_settings.agent_v3_enabled else plan_turn_v2),
-                                    settings, key, state.context.history, message,
-                                    allow_voice=allow_voice,
-                                    visual_context=visual_context, trace_id=turn_id,
-                                    group_context=recent_group_context,
-                                    character_core_v2=self.planner_settings.character_core_v2_enabled,
-                                    character_channel="qq_group" if current.kind == "group" else "qq_private",
-                                        relationship_behavior_r1=self.planner_settings.relationship_behavior_r1_enabled,
-                                        relationship_tier=relation_tier,
-                                        relationship_hint=relation_hint,
-                                        trusted_context_notes=planner_context_notes)
-                                action = choose_action(
-                                    plan, allow_silence=allow_silence,
-                                    already_waited=(bool(state.planner_waits) or image_ref is not None
-                                                    or current.kind == "group"))
                             # Authorized exact no-reply requests do not depend on
                             # the model selecting stop. Never override host policy.
                             from zhuangfy.agent_v2.silence_intent import explicit_current_turn_silence
@@ -1526,6 +1611,12 @@ class QqBridge:
                             log_event("QQ", "思考V2",
                                       f"{current.scope} · 行为：{action} · 意图：{plan.social_intent[:70]} · "
                                       f"语气：{plan.tone} · 置信度：{plan.confidence:.2f}")
+                            record_decision(
+                                "plan", scope=current.scope, action=action,
+                                requested=getattr(plan, "action", ""),
+                                confidence=round(float(plan.confidence or 0), 2),
+                                delivery=getattr(plan, "delivery", "text"),
+                                group=int(current.kind == "group"))
                             # Audit the final action (after deterministic policy), not
                             # an intermediate engine result that may be overridden.
                             from zhuangfy.context_protocol import AgentDecision
@@ -1568,10 +1659,7 @@ class QqBridge:
                                                                  action="stop", group=current.kind == "group")
                                 log_event("QQ", "静默V2", f"{current.scope} · 已授权不回复本批消息")
                                 continue
-                            # Unknown/unwired tool requests never execute. Replyer must
-                            # not claim a device action happened merely because it was planned.
-                            if isinstance(plan, PlanDecision) and plan.action == "tool":
-                                log_event("QQ", "工具V2", f"{current.scope} · 工具尚未接入，回退文字回复")
+                            plan = reply_guidance(result)
                             state.planner_waits = 0
                             state.waited_seconds = 0
                         except Exception as error:
@@ -1598,49 +1686,36 @@ class QqBridge:
                             log_event("QQ", "思考", f"{current.scope} · 阶段跳过：{type(error).__name__}")
                     else:
                         log_event("QQ", "思考", f"{current.scope} · 可选思考阶段未启用，直接生成回复")
-                    emotion_prompt = candidate.to_prompt()
+                    # One bounded expression brief (see zhuangfy/persona/turn_brief.py)
+                    # instead of four blocks competing for the model client's cap.
+                    qq_channel = ("qq_group" if current.kind == "group"
+                                  else "qq_private")
+                    extras = []
                     if completed_wait:
-                        emotion_prompt += (f"\n宿主已等待 {completed_wait} 秒。"
-                                           "现在回应本轮合并后的消息，不要再声称需要等待。")
-                    if plan.prompt():
-                        emotion_prompt += "\n" + plan.prompt()
+                        extras.append(f"宿主已等待 {completed_wait} 秒。"
+                                      "现在回应本轮合并后的消息，不要再声称需要等待。")
                     if image_ref is not None and message.strip() == IMAGE_ONLY_PROMPT:
-                        emotion_prompt += (
-                            "\n对方只是把图片分享给你，没有要求识别清单。"
-                            "像回应朋友分享的画面一样，抓住一个值得回应的重点或感觉，"
-                            "可以谈画面像在表达什么，并用一个可见细节作依据，自然说一两句；"
-                            "不要从头罗列物件、只评一句‘好看’，也不要例行追问‘想聊这张图还是要我判断什么’。"
-                            "如果画面意图不明，可以轻松接住图片的情绪或反差，不替对方决定它的含义。"
-                            "将对图片用途与用户心情的分析留在内部；直接回应，不要用‘你是想表达……对吧’开头。"
-                            "若确有疲惫或低落线索，可结合此前对话给予温和关心，但不可把图片人物的心情直接归为用户。"
-                            "分享图片不等于要求做图片说明；不要默认询问图片是谁发的。"
-                        )
-                    if voice_preferred or (voice_allowed and
+                        extras.append(
+                            "对方只是分享图片，没有要求识别清单：抓住一个值得回应的重点或感觉，"
+                            "用一个可见细节作依据，自然说一两句；不罗列物件、不评一句‘好看’、"
+                            "不追问用途。图片人物的心情不等于对方的心情。")
+                    if voice_expected or (voice_allowed and
                             plan.delivery == "voice" and plan.confidence >= 0.5):
-                        emotion_prompt += ("\n本轮回复会直接作为语音内容播放。只输出你真正要对用户说的话，"
-                                           "不要写‘发语音了’、‘轻声说’等动作、语气或发送方式的旁白；"
-                                           "不用括号、角色名、Markdown 或表情符号，尽量不超过 160 字。")
+                        extras.append("本轮回复会直接作为语音播放。只输出要说的话，"
+                                      "不写动作或发送方式，不用 Markdown 和表情符号，"
+                                      "尽量不超过 160 字。")
                     if self.planner_settings.character_core_v2_enabled:
                         scene = character_behavior(
-                            settings.system_prompt, message,
-                            channel="qq_group" if current.kind == "group" else "qq_private",
-                        ).guidance
+                            settings.system_prompt, message, channel=qq_channel,
+                            limit=380).guidance
                     else:
                         scene = fangyi_guidance(settings.system_prompt, message,
                                                 enabled=self.planner_settings.fangyi_scene_skill)
                     if scene:
-                        emotion_prompt += "\n" + scene
                         log_event("QQ", "角色场景", f"{current.scope} · {scene}")
-                    if self.planner_settings.relationship_behavior_r1_enabled:
-                        from zhuangfy.persona.relationship_behavior_r1 import behavior_r1
-                        r1 = behavior_r1(settings.system_prompt, message,
-                                         channel="qq_group" if current.kind == "group" else "qq_private",
-                                         tier=relation_tier)
-                        if r1.guidance:
-                            # Model client caps emotion_context: evidence guidance first.
-                            emotion_prompt = relation_hint + "\n" + r1.guidance + "\n" + emotion_prompt
-                    from zhuangfy.agent_v2.replyer import REPLYER_OUTPUT_RULE
-                    emotion_prompt = REPLYER_OUTPUT_RULE + "\n" + emotion_prompt
+                    emotion_prompt = turn.brief(
+                        settings.system_prompt, plan_text=plan.prompt(), scene=scene,
+                        emotion=candidate.to_prompt(), extras=tuple(extras))
                     member_key = None
                     member_snapshot = ""
                     if (image_ref is None and self.member_store is not None and current.kind == "private"
@@ -1772,29 +1847,12 @@ class QqBridge:
                                   f"{current.scope} · Planner 已读 "
                                   + ", ".join(read.source for read in skill_session.reads)
                                   + f" · {len(skill_context)}字")
-                    if (self.planner_settings.character_knowledge_v1_enabled
-                            and not skill_tool_available):
-                        try:
-                            found = retrieve_character_knowledge(
-                                settings.system_prompt, message, enabled=True)
-                            if found:
-                                lore = knowledge_context(found)
-                                if len(notes) + len(lore) + 1 > 2600:
-                                    lore = knowledge_context(found[:1])
-                                if len(notes) + len(lore) + 1 <= 2600:
-                                    notes += "\n" + lore
-                                    log_event("QQ", "角色知识",
-                                              f"{current.scope} · 命中 {len(found)} 个带来源整理条目")
-                        except (OSError, ValueError, TypeError) as error:
-                            log_event("QQ", "角色知识跳过", type(error).__name__)
                     log_event("QQ", "生成开始", f"turn:{turn_id} · {current.scope}")
                     reply = await asyncio.to_thread(
-                        invoke_stage, "reply", settings, key,
-                        state.context.history, message, emotion_context=emotion_prompt,
-                        context_notes=notes, skill_context=skill_context,
-                        tool_context=tool_feedback,
-                        group_context=recent_group_context,
-                        visual_context=visual_context, trace_id=turn_id)
+                        turn.generate, invoke_stage, settings, key, brief=emotion_prompt,
+                        notes=notes, skill=skill_context, feedback=tool_feedback,
+                        include_lore=self.planner_settings.character_knowledge_v1_enabled and not skill_tool_available,
+                        on_lore_error=lambda kind: log_event("QQ", "角色知识跳过", kind))
                     log_event("QQ", "已生成", f"turn:{turn_id} · {current.scope}")
                 # R1 may remove an obvious opening stage cue in ordinary chat.
                 # This is presentation only; E1 preserves raw generated text.
@@ -1816,8 +1874,33 @@ class QqBridge:
                     log_event("QQ", "格式问题",
                               f"turn:{turn_id} · 模型只返回了旁白或空文本，已保留用户原文")
                     continue
-                use_voice = voice_preferred or (voice_allowed and
-                             plan.delivery == "voice" and plan.confidence >= 0.5)
+                # "严格" is the policy without the experiment switch. It is
+                # always computed so the two days produce a baseline even if
+                # someone turns the switch off mid-way.
+                strict_voice, strict_reason = resolve_voice(
+                    capability=voice_capability, preference=delivery_pref,
+                    mode=delivery_mode, plan_delivery=plan.delivery,
+                    plan_confidence=plan.confidence, text=cleaned,
+                    limit=MAX_VOICE_CHARS)
+                use_voice, voice_reason = resolve_voice(
+                    capability=voice_capability, preference=delivery_pref,
+                    mode=delivery_mode, plan_delivery=plan.delivery,
+                    plan_confidence=plan.confidence, text=cleaned,
+                    limit=MAX_VOICE_CHARS, owns=owns_delivery)
+                if owns_delivery:
+                    # One line per turn: what the strict policy would have said
+                    # versus what the Planner actually got.
+                    log_event("QQ", "投递对照",
+                              f"{current.scope} · Planner={plan.delivery}/"
+                              f"{plan.confidence:.2f} · 严格={strict_reason}"
+                              f"({'语音' if strict_voice else '文字'}) · 实际={voice_reason}"
+                              f"({'语音' if use_voice else '文字'})")
+                record_decision("delivery", scope=current.scope,
+                                planner=getattr(plan, "delivery", "text"),
+                                confidence=round(float(plan.confidence or 0), 2),
+                                strict=strict_reason, actual=voice_reason,
+                                voice=int(use_voice),
+                                group=int(current.kind == "group"))
                 if use_voice:
                     spoken = spoken_reply(cleaned)
                     if spoken != cleaned:
@@ -1828,9 +1911,15 @@ class QqBridge:
                             continue
                         log_event("QQ", "语音文本", f"{current.scope} · 省略开头的发送方式描述")
                         cleaned = spoken
-                    use_voice = bool(cleaned) and len(cleaned) <= MAX_VOICE_CHARS
+                    # The spoken form is what actually gets synthesized, so the
+                    # suitability check runs on it, not on the original text.
+                    use_voice = voice_friendly(cleaned, limit=MAX_VOICE_CHARS)
                     if use_voice:
                         parts = [cleaned]  # A spoken turn is one audio message.
+                    else:
+                        voice_reason = "voice_unfit_after_cleanup"
+                log_event("QQ", "投递形式",
+                          f"{current.scope} · {'语音' if use_voice else '文字'} · {voice_reason}")
                 if not use_voice:
                     # For long voice-request replies, fall back to short text
                     # bubbles as usual rather than synthesizing partial audio.
@@ -1838,7 +1927,8 @@ class QqBridge:
                                                   max_parts=reply_parts_cap)
                 delivery = PartialReply(
                     user_text=message, canonical_reply=cleaned, parts=tuple(parts),
-                    delivered=0, emotion=candidate, settings=settings,
+                    progress=DeliveryProgress(turn_id, f"qq:{self.bot_id}:{current.scope}", len(parts)),
+                    emotion=candidate, settings=settings,
                     api_key=key, member_key=member_key, turn_id=turn_id, voice=use_voice,
                     memory_ref=memory_ref,
                     evidence_scope=evidence_scope,
@@ -1849,11 +1939,7 @@ class QqBridge:
                     meaning_hash=meaning_hash, meaning_text=meaning_text,
                     meaning_source_message_id=meaning_source_message_id)
                 log_event("QQ", "投递开始", f"turn:{turn_id} · {len(delivery.parts)} 段")
-                count, uncertain = await self._send_reply_parts(
-                    current, delivery.parts, voice=delivery.voice)
-                delivery.delivered = count
-                delivery.uncertain = uncertain
-                if delivery.delivered == len(delivery.parts):
+                if await self._deliver_remaining(current, delivery):
                     await self._finish_reply(state, current, delivery)
                 else:
                     # The remaining parts are kept in memory: explicit
@@ -1861,8 +1947,8 @@ class QqBridge:
                     if current.kind == "private":
                         state.partial_replies.append(delivery)
                     log_event("QQ", "未完全投递",
-                              f"turn:{turn_id} · {count}/{len(delivery.parts)} 段已确认"
-                              + (" · 某段的确认状态不明" if uncertain else " · 发送被限制"))
+                              f"turn:{turn_id} · {delivery.delivered}/{len(delivery.parts)} 段已确认"
+                              + (" · 某段的确认状态不明" if delivery.progress.uncertain else " · 发送被限制"))
             except ModelRoutesFailed as error:
                 state.last_failed_generation = message
                 state.last_failed_image = image_ref
@@ -1874,6 +1960,23 @@ class QqBridge:
                 print(f"QQ 回复失败（{current.scope}）：{type(error).__name__}")
                 log_event("QQ", "失败", f"{current.scope} · {type(error).__name__}"
                           + (f" · {error}" if isinstance(error, ValueError) else ""))
+
+    async def _deliver_remaining(self, incoming: Incoming, delivery: PartialReply) -> bool:
+        progress = delivery.progress
+        target = f"qq:{self.bot_id}:{incoming.scope}"
+        if target != progress.target or delivery.turn_id != progress.turn_id:
+            raise ValueError("Refusing to send a reply to a different conversation")
+        offset = progress.confirmed
+        if offset == progress.total:
+            return False
+        count, uncertain = await self._send_reply_parts(
+            incoming, delivery.parts[offset:], voice=delivery.voice and offset == 0,
+            continuation=offset > 0)
+        confirmed = offset + count
+        status = ("accepted" if confirmed == progress.total else
+                  "uncertain" if uncertain else "rejected")
+        return progress.record(DeliveryReceipt(
+            delivery.turn_id, target, confirmed, progress.total, status))
 
     async def _send_reply_parts(self, incoming: Incoming, parts: tuple[str, ...],
                                 *, voice: bool = False, continuation: bool = False
@@ -1955,10 +2058,8 @@ class QqBridge:
             try:
                 claim = MemoryChannel("qq", str(self.bot_id), str(current.user_id))
                 await asyncio.to_thread(
-                    self.memory_client.complete_reply, claim,
-                    conversation_id=delivery.memory_ref["conversation_id"],
-                    entry_id=delivery.memory_ref["entry_id"],
-                    reply_id=delivery.turn_id, content=delivery.canonical_reply)
+                    commit_reply, self.memory_client, claim, delivery.memory_ref,
+                    delivery.progress.accepted, delivery.canonical_reply)
                 relationship_receipt = True
             except Exception as error:
                 log_event("记忆", "送达记录失败", f"新记忆服务写入失败：{type(error).__name__}")
@@ -2066,12 +2167,14 @@ class QqBridge:
                          continuation: bool = False) -> bool:
         audio = None
         voice_permitted = (
-            (incoming.kind == "private" and incoming.user_id in self.settings.voice_private_ids)
-            or (incoming.kind == "group" and incoming.directed
-                and incoming.group_id in self.settings.voice_group_ids))
+            (incoming.kind == "private" and self.settings.private_voice_enabled
+             and (self.settings.allow_all_private
+                  or incoming.user_id in self.settings.allowed_private_ids))
+            or (incoming.kind == "group" and self.settings.group_voice_enabled
+                and incoming.group_id in self.settings.allowed_group_ids))
         if voice and voice_permitted:
             try:
-                audio = await asyncio.to_thread(synthesize_qq_voice, reply)
+                audio = await asyncio.to_thread(self.synthesize or synthesize_qq_voice, reply)
             except Exception as error:
                 log_event("QQ", "语音回退", f"{incoming.scope} · {type(error).__name__}: {error}")
                 if incoming.kind == "group":
@@ -2097,22 +2200,27 @@ class QqBridge:
                     with tempfile.TemporaryDirectory(prefix="zhuangfy-qq-") as directory:
                         path = Path(directory) / "reply.wav"
                         path.write_bytes(audio)
-                        await self.action("send_private_msg", {"user_id": incoming.user_id,
+                        sent = await self.action("send_private_msg", {"user_id": incoming.user_id,
                             "message": [{"type": "record", "data": {"file": path.as_uri()}}]}, timeout=60)
                 else:
-                    await self.action("send_private_msg", {"user_id": incoming.user_id,
-                                                           "message": reply, "auto_escape": True})
+                    sent = await self.action("send_private_msg", {"user_id": incoming.user_id,
+                                                                  "message": reply, "auto_escape": True})
             else:
                 if audio is not None:
                     with tempfile.TemporaryDirectory(prefix="zhuangfy-qq-") as directory:
                         path = Path(directory) / "reply.wav"
                         path.write_bytes(audio)
-                        await self.action("send_group_msg", {"group_id": incoming.group_id,
+                        sent = await self.action("send_group_msg", {"group_id": incoming.group_id,
                             "message": [{"type": "record", "data": {"file": path.as_uri()}}]},
                             timeout=60)
                 else:
-                    await self.action("send_group_msg", {"group_id": incoming.group_id,
+                    sent = await self.action("send_group_msg", {"group_id": incoming.group_id,
                         "message": reply, "auto_escape": True})
+            # Remember what the bot said, so "回复这条消息" can be treated as a
+            # direct call without guessing from nicknames.
+            sent_id = str((sent or {}).get("message_id") or "")[:64]
+            if sent_id:
+                self.bot_message_ids.append(sent_id)
             if not continuation:
                 self.limiter.mark_sent(incoming, time.monotonic())
             if (incoming.kind == "private" and self.proactive_config.enabled
@@ -2356,7 +2464,7 @@ class QqBridge:
     async def run_forever(self) -> None:
         from websockets.asyncio.client import connect
 
-        token = load_snowluma_token()
+        token = load_snowluma_token(self.settings.ws_url)
         headers = {"Authorization": f"Bearer {token}"} if token else None
         scheduled = (asyncio.create_task(self.scheduled_loop())
                      if self.scheduled_store is not None else None)
@@ -2370,7 +2478,7 @@ class QqBridge:
                                    proxy=None) as self.ws:
                     receiver = asyncio.create_task(self.receive())
                     login = await self.action("get_login_info", {})
-                    self.bot_id = int(login["user_id"])
+                    self.bot_id = verified_login(login)
                     try:
                         identity_path = IDENTITY_FILE
                         temporary = identity_path.with_suffix(".tmp")
@@ -2382,7 +2490,7 @@ class QqBridge:
                         self.accept(event)
                     self.early_events.clear()
                     self._wake_group_capture()
-                    print(f"已连接 SnowLuma；机器人账号 {self.bot_id}，私聊模式 {'全部开放' if self.settings.allow_all_private else f'白名单 {len(self.settings.allowed_private_ids)} 个'}，群白名单 {len(self.settings.allowed_group_ids)} 个")
+                    print(f"已连接 SnowLuma，已确认登录身份。私聊模式 {'全部开放' if self.settings.allow_all_private else f'白名单 {len(self.settings.allowed_private_ids)} 个'}，群白名单 {len(self.settings.allowed_group_ids)} 个")
                     if self.proactive_config.enabled:
                         proactive = asyncio.create_task(self.proactive_loop())
                     backfill = asyncio.create_task(

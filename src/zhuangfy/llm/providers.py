@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 from zhuangfy.persona.defaults import DEFAULT_PROMPT, migrate_legacy_prompt
 from zhuangfy.observability.activity_log import current_turn_context, log_event
 from zhuangfy.paths import Paths
+from . import chatgpt_subscription
 
 
 ROOT = Paths.current().data_root
@@ -79,6 +80,11 @@ class LlmSettings:
     memory_enabled: bool = False
 
     def validated(self) -> "LlmSettings":
+        if self.provider == chatgpt_subscription.PROVIDER:
+            if self.base_url.strip().rstrip("/") != chatgpt_subscription.BASE_URL or not self.model.strip():
+                raise ValueError("ChatGPT 订阅需要官方 API 地址和模型 ID")
+            return LlmSettings(self.provider, chatgpt_subscription.BASE_URL, self.model.strip(),
+                               self.system_prompt.strip(), bool(self.memory_enabled))
         if self.provider not in PROVIDERS:
             raise ValueError("不支持的模型供应商")
         if not self.model.strip():
@@ -96,7 +102,8 @@ class LlmSettings:
 
 def load_settings() -> LlmSettings:
     try:
-        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        source = Paths.current().settings_source(SETTINGS_FILE)
+        data = json.loads(source.read_text(encoding="utf-8"))
         saved = {key: data[key] for key in ("provider", "base_url", "model", "system_prompt", "memory_enabled") if key in data}
         if isinstance(saved.get("system_prompt"), str):
             saved["system_prompt"] = migrate_legacy_prompt(saved["system_prompt"])
@@ -115,9 +122,13 @@ def save_settings(settings: LlmSettings) -> None:
 
 def load_key(provider: str) -> str:
     name = KEY_NAMES[provider]
-    if not ENV_FILE.is_file():
+    source = Paths.current().secret_source(ENV_FILE, name)
+    if provider == "custom" and source != ENV_FILE and SETTINGS_FILE.is_file():
+        # An unbound, inherited custom key cannot follow a local endpoint edit.
         return ""
-    for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+    if not source.is_file():
+        return ""
+    for line in source.read_text(encoding="utf-8-sig").splitlines():
         key, separator, value = line.partition("=")
         if separator and key.strip() == name:
             return value.strip().strip('"').strip("'")
@@ -141,6 +152,8 @@ def save_key(provider: str, key: str) -> None:
 def list_models(settings: LlmSettings, key: str, *, timeout: float = 12) -> list[str]:
     """Read /models, or Hachimi's public catalog before a key is supplied."""
     settings = settings.validated()
+    if settings.provider == chatgpt_subscription.PROVIDER:
+        return chatgpt_subscription.list_models(timeout)
     public_hachimi = settings.provider == "hachimi" and not key
     if settings.provider not in {"custom", "hachimi"} and not key:
         raise ValueError(f"请先填写或保存{PROVIDERS[settings.provider]} API Key")
@@ -225,7 +238,7 @@ def build_tool_evidence_message(tool_context: str) -> dict[str, str]:
     )}
 
 
-def chat(settings: LlmSettings, key: str, history: list[dict[str, str]], user_text: str, *, memories: list[dict] | None = None, emotion_context: str = "", context_notes: str = "", tool_context: str = "", visual_context: str = "", group_context: str = "", skill_context: str = "", timeout: float = 60, stage: str = "回复", image_data_url: str | None = None, force_json: bool = False, thinking: str = "auto", structured_format: dict | None = None) -> str:
+def chat(settings: LlmSettings, key: str, history: list[dict[str, str]], user_text: str, *, memories: list[dict] | None = None, emotion_context: str = "", context_notes: str = "", tool_context: str = "", visual_context: str = "", group_context: str = "", skill_context: str = "", timeout: float = 60, stage: str = "回复", image_data_url: str | None = None, force_json: bool = False, thinking: str = "auto", structured_format: dict | None = None, reasoning_effort: str = "") -> str:
     settings = settings.validated()
     if thinking not in {"auto", "enabled", "disabled"}:
         raise ValueError("无效的模型思考设置")
@@ -238,7 +251,10 @@ def chat(settings: LlmSettings, key: str, history: list[dict[str, str]], user_te
         re.fullmatch(r"data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}", image_data_url) is None
     ):
         raise ValueError("图片格式或大小无效")
-    if not key and settings.provider != "custom":
+    subscription = settings.provider == chatgpt_subscription.PROVIDER
+    if subscription and (stage not in {"回复", "思考"} or image_data_url is not None):
+        raise ValueError("ChatGPT 订阅候选仅用于文本回复和 Planner")
+    if not key and settings.provider != "custom" and not subscription:
         raise ValueError(f"请先输入并保存{PROVIDERS[settings.provider]} API Key")
     messages = []
     if settings.system_prompt:
@@ -297,7 +313,7 @@ def chat(settings: LlmSettings, key: str, history: list[dict[str, str]], user_te
                     not isinstance(wrapped.get("schema"), dict)):
                 raise ValueError("Invalid Planner JSON schema")
         request_body["response_format"] = structured_format
-    elif force_json and settings.provider == "siliconflow":
+    elif force_json and settings.provider in {"siliconflow", chatgpt_subscription.PROVIDER}:
         request_body["response_format"] = {"type": "json_object"}
     payload = json.dumps(request_body, ensure_ascii=False).encode("utf-8")
     turn_id, channel = current_turn_context()
@@ -336,6 +352,13 @@ def chat(settings: LlmSettings, key: str, history: list[dict[str, str]], user_te
             input_event["text"] = visible
             input_event["truncated"] = True
         log_event("模型", "输入原句", json.dumps(input_event, ensure_ascii=False))
+    if subscription:
+        log_event("模型", "调用", f"{stage} · ChatGPT 订阅 / {settings.model} · responses")
+        response_format = request_body.get("response_format")
+        if response_format and response_format["type"] == "json_schema":
+            response_format = {"type": "json_schema", **response_format["json_schema"]}
+        return chatgpt_subscription.reply(settings.model, messages, timeout,
+                                           reasoning_effort=reasoning_effort, text_format=response_format)
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"

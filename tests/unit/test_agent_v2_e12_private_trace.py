@@ -29,7 +29,7 @@ class E12PrivateTraceTests(unittest.TestCase):
         def fake_stage(*args, **kwargs):
             received.update(kwargs)
             return '{"action":"reply","confidence":0.9,"reply_style":"normal"}'
-        with patch.dict(sys.modules, {"model_routes": SimpleNamespace(invoke_stage=fake_stage)}):
+        with patch.dict(sys.modules, {"zhuangfy.llm.routes": SimpleNamespace(invoke_stage=fake_stage)}):
             plan = plan_turn_v2(SimpleNamespace(system_prompt="你是庄方宜。"), "fake",
                                 [], "你还记得项目名吗？", routes=route,
                                 trusted_context_notes="合成可信历史：项目为 AuroraKit。")

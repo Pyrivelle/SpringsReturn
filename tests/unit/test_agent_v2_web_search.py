@@ -121,7 +121,7 @@ class DeepSeekAdapterTests(unittest.TestCase):
 
 class SearchActivationTests(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_skill_activation_key_and_deferred_discovery(self):
-        root = Path(__file__).resolve().parents[2] / "SenseVoice" / "skills"
+        root = Path(__file__).resolve().parents[2] / "plugins" / "skills"
         self.assertTrue((root / "web_search" / "skill.json").is_file())
         with patch.dict(os.environ, {"ZHUANGFY_DEEPSEEK_API_KEY": ""}), \
              patch("zhuangfy.llm.model_registry.load_registry",
@@ -149,7 +149,7 @@ class SearchActivationTests(unittest.IsolatedAsyncioTestCase):
                          registry.public_names(scope="group"))
 
     async def test_reuses_only_saved_official_deepseek_provider_key(self):
-        root = Path(__file__).resolve().parents[2] / "SenseVoice" / "skills"
+        root = Path(__file__).resolve().parents[2] / "plugins" / "skills"
         providers = (
             SimpleNamespace(id="other", kind="deepseek",
                             base_url="https://gateway.example.com"),

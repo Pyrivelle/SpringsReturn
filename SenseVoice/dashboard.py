@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from activity_log import format_event, log_event, receive_event, session_snapshot
 from branding import APP_NAME, app_icon
+from zhuangfy import __version__
 from zhuangfy.paths import Paths
 from zhuangfy.storage import RESULT_FILE, estimated_bytes
 from zhuangfy.memory.routing import legacy_memory_allowed, new_memory_selected
@@ -34,11 +35,15 @@ from llm import (
 )
 from persona_packs import BUILTIN_PACKS, matching_pack
 from owner_memory import current_bot_id, load_link, save_link
-from gpt_sovits import (ENGINE_ROOT, SpeechSettings, available_models, save_model_config,
+from gpt_sovits import (ENGINE_ROOT, MODEL_CONFIG, SHARED_MODEL_CONFIG, SHARED_VOICE_ID, VOICE_MODELS_CONFIG,
+                        SpeechSettings, available_models, save_model_config,
                         load_settings as load_speech_settings, save_settings as save_speech_settings)
 from qq_bridge import QqSettings, SETTINGS_FILE as QQ_SETTINGS_FILE, load_snowluma_token
 from zhuangfy.agent_v2.proactive_delivery import ProactiveConfig
 from chat_page import ChatPage
+from turn_planner import PlannerSettings
+from zhuangfy.agent_v2.skills import inspect_skills
+from desktop_scheduled import DesktopScheduleDriver
 from chat_stream import ChatStreamPage
 from model_management_page import ModelManagementPage
 from model_routes import load_route_key, load_routes
@@ -200,7 +205,7 @@ def _drop_memory_non_bridge_secrets(environment: QProcessEnvironment) -> QProces
 class Dashboard(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(f"{APP_NAME} · 控制台")
+        self.setWindowTitle(f"{APP_NAME} v{__version__}")
         self.setMinimumSize(940, 620)
         self.window_preferences = load_window_preferences()
         self._window_resize_ready = False
@@ -264,10 +269,10 @@ class Dashboard(QMainWindow):
         side = QVBoxLayout(sidebar)
         side.setContentsMargins(16, 25, 16, 20)
         side.setSpacing(4)
-        brand = QLabel("庄方宜")
+        brand = QLabel(APP_NAME)
         brand.setObjectName("brand")
         side.addWidget(brand)
-        subbrand = QLabel("ZHUANGFY  /  DESKTOP")
+        subbrand = QLabel(f"v{__version__}  ·  庄方宜")
         subbrand.setObjectName("subbrand")
         side.addWidget(subbrand)
         side.addSpacing(25)
@@ -307,6 +312,7 @@ class Dashboard(QMainWindow):
         self.chat_page.open_models.connect(lambda: self.switch_page(PAGE_MODEL))
         self.chat_page.open_voice.connect(self.open_voice)
         self.pages.addWidget(self.chat_page)
+        self.schedule_driver = DesktopScheduleDriver(self, self.chat_page)
         self.chat_stream = ChatStreamPage(self)
         self.pages.addWidget(self.chat_stream)
         self.pages.addWidget(self._memory_page())
@@ -320,6 +326,12 @@ class Dashboard(QMainWindow):
         self.switch_page(PAGE_HOME)
         QTimer.singleShot(0, self.show_storage_migration_result)
         self.setStyleSheet(STYLE)
+        # Minimal Qt installations can substitute a much wider fallback font.
+        brand.ensurePolished()
+        available = sidebar.width() - side.contentsMargins().left() - side.contentsMargins().right()
+        needed = brand.fontMetrics().horizontalAdvance(brand.text())
+        if needed > available:
+            brand.setStyleSheet(f"font-size: {max(10, brand.font().pixelSize() * available // needed)}px;")
         self.statusBar().showMessage("控制台就绪")
 
         self.timer = QTimer(self)
@@ -340,7 +352,7 @@ class Dashboard(QMainWindow):
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
-        self.tray.setToolTip("庄方宜 · ZhuangFY")
+        self.tray.setToolTip(f"庄方宜 · {APP_NAME}")
         menu = self.tray.contextMenu()
         if menu is None:
             from PySide6.QtWidgets import QMenu
@@ -354,7 +366,7 @@ class Dashboard(QMainWindow):
             action.triggered.connect(callback)
             menu.addAction(action)
         menu.addSeparator()
-        quit_action = QAction("退出 ZhuangFY", self)
+        quit_action = QAction(f"退出 {APP_NAME}", self)
         quit_action.triggered.connect(self.quit_app)
         menu.addAction(quit_action)
         self.tray.setContextMenu(menu)
@@ -623,16 +635,15 @@ class Dashboard(QMainWindow):
             "初识 L0 QQ 号", ", ".join(map(str, sorted(saved.initial_l0_private_ids))))
         self.initial_l0_private_ids.setPlaceholderText("测试账号用初识语气；须先加入私聊 QQ 号")
         rule_form.addRow("初识 L0 QQ 号", self.initial_l0_private_ids)
-        self.voice_private_ids = _line("允许模型选择语音的 QQ 号", ", ".join(map(str, sorted(saved.voice_private_ids))))
-        self.voice_private_ids.setPlaceholderText("留空则只发文字；仅限已在私聊白名单中的账号")
-        rule_form.addRow("语音回复 QQ 号", self.voice_private_ids)
+        self.private_voice_enabled = ToggleSwitch("允许已准入的私聊使用语音回复")
+        self.private_voice_enabled.setChecked(saved.private_voice_enabled)
+        rule_form.addRow("私聊语音", self.private_voice_enabled)
         self.group_ids = _line("群聊白名单", ", ".join(map(str, sorted(saved.allowed_group_ids))))
         self.group_ids.setPlaceholderText("不填则关闭群聊")
         rule_form.addRow("群号", self.group_ids)
-        self.voice_group_ids = _line("允许明确请求语音的群号",
-                                    ", ".join(map(str, sorted(saved.voice_group_ids))))
-        self.voice_group_ids.setPlaceholderText("须在群聊白名单中；仅被 @ 且明确要求语音时使用")
-        rule_form.addRow("群语音群号", self.voice_group_ids)
+        self.group_voice_enabled = ToggleSwitch("允许白名单群的回复使用语音")
+        self.group_voice_enabled.setChecked(saved.group_voice_enabled)
+        rule_form.addRow("群聊语音", self.group_voice_enabled)
         self.private_cooldown = self._number(saved.private_cooldown_seconds, 0, 120, decimal=True)
         rule_form.addRow("私聊间隔 / 秒", self.private_cooldown)
         self.private_reply_parts = self._number(saved.private_max_reply_parts, 1, 3)
@@ -647,7 +658,10 @@ class Dashboard(QMainWindow):
         rule_form.addRow("合并消息等待 / 秒", self.quiet_seconds)
         rules_layout.addLayout(rule_form)
         rules_layout.addWidget(_button("保存 QQ 配置", self.save_qq, primary=True))
-        self.qq_feedback = QLabel(config_message or "设置保存在本机 qq_settings.json；运行中的桥接需重启生效。")
+        linked = Paths.current().settings_source(QQ_SETTINGS_FILE) != QQ_SETTINGS_FILE
+        save_hint = ("已关联原 QQ 设置。保存后优先使用新目录的配置，原文件保持不变。"
+                     if linked else "设置保存在本机 qq_settings.json。运行中的桥接需重启后生效。")
+        self.qq_feedback = QLabel(config_message or save_hint)
         self.qq_feedback.setObjectName("muted")
         self.qq_feedback.setWordWrap(True)
         rules_layout.addWidget(self.qq_feedback)
@@ -683,7 +697,7 @@ class Dashboard(QMainWindow):
         return page
 
     def _plugins_page(self) -> QScrollArea:
-        page, column = self._page("插件管理", "查看本机接入组件的运行状态；开关功能尚未开放。")
+        page, column = self._page("插件管理", "查看服务连接与 QQ 工具配置。打开此页不会加载插件代码。")
         self.plugin_states = {}
         self.plugin_indicators = {}
         self.plugin_switches = {}
@@ -752,8 +766,31 @@ class Dashboard(QMainWindow):
             self.plugin_cards[key] = card
             self.plugin_grid.addWidget(card, index // 3, index % 3)
         column.addLayout(self.plugin_grid)
+        tools, layout = _card("QQ 工具插件", "清单只反映配置。桥接启动时加载已启用的插件，每轮再校验身份和授权。")
+        self.skill_summary = QLabel()
+        self.skill_summary.setWordWrap(True)
+        self.skill_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.skill_summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.skill_summary)
+        layout.addWidget(_button("重新读取配置", self._refresh_skill_summary),
+                         alignment=Qt.AlignmentFlag.AlignLeft)
+        column.addWidget(tools)
         column.addStretch()
         return page
+
+    def _refresh_skill_summary(self):
+        try:
+            config = PlannerSettings.load(DATA_ROOT / "cognition_settings.json")
+            enabled = config.agent_v2_enabled and config.agent_v2_tools_enabled
+            statuses = inspect_skills(Paths.current().skills_root, DATA_ROOT / "skills_settings.json")
+            lines = [f"工具调用  {'已开启' if enabled else '未开启'}    ·    已发现 {len(statuses)} 项"]
+            for item in statuses:
+                state = ("清单无效或缺失" if item.error else "未启用" if not item.enabled else
+                         "配置已启用" if enabled else "已启用，等待开启工具调用")
+                lines.append(f"{item.name}    {item.version}    ·    {state}")
+            self.skill_summary.setText("\n".join(lines))
+        except (OSError, ValueError, TypeError) as error:
+            self.skill_summary.setText(f"读取失败（{type(error).__name__}），请检查工具和规划配置。")
 
     def _system_page(self) -> QScrollArea:
         page, column = self._page("系统设置", "调整窗口与本地文件保存位置。")
@@ -1010,13 +1047,13 @@ class Dashboard(QMainWindow):
         column.addWidget(control)
 
         speech = load_speech_settings()
-        voice_card, voice_layout = _card("GPT-SoVITS v2Pro")
+        voice_card, voice_layout = _card("GPT-SoVITS")
         self.tts_service_state = QLabel()
         voice_layout.addWidget(self.tts_service_state)
         voice_form = QFormLayout()
         self.tts_engine = QComboBox()
         self.tts_engine.addItem("系统语音（当前可用）", "system")
-        self.tts_engine.addItem("GPT-SoVITS v2Pro", "gpt_sovits")
+        self.tts_engine.addItem("GPT-SoVITS", "gpt_sovits")
         self.tts_engine.setCurrentIndex(self.tts_engine.findData(speech.engine))
         voice_form.addRow("语音引擎", self.tts_engine)
         self.tts_models = available_models()
@@ -1091,7 +1128,9 @@ class Dashboard(QMainWindow):
             settings.validated()
             if settings.engine == "gpt_sovits" and model is None:
                 raise ValueError("未找到可用的 GPT 与 SoVITS 模型权重")
-            if settings.engine == "gpt_sovits" and _port_open(settings.endpoint):
+            if settings.model_id == SHARED_VOICE_ID:
+                self._finish_tts_save(settings)
+            elif settings.engine == "gpt_sovits" and _port_open(settings.endpoint):
                 self._tts_pending_settings = settings
                 self._tts_pending_model = model
                 self._tts_switch_step = 0
@@ -1172,9 +1211,14 @@ class Dashboard(QMainWindow):
             self.tts_feedback.setText("本机 9880 端口已有语音服务运行；可以直接使用（不由本控制台管理）。")
             self.refresh_home_voice_status()
             return
-        config = ENGINE_ROOT / "GPT_SoVITS" / "configs" / "shimano_v2pro.yaml"
+        shared = VOICE_MODELS_CONFIG.is_file()
+        config = SHARED_MODEL_CONFIG if shared else MODEL_CONFIG
         if not config.is_file():
-            self.tts_feedback.setText("GPT-SoVITS v2Pro 配置尚未安装完成。")
+            self.tts_feedback.setText("GPT-SoVITS 配置尚未安装完成。")
+            return
+        if shared:
+            self.tts_server.start("schtasks.exe", ["/Run", "/TN", "GPT-SoVITS Shared v3"])
+            self.tts_feedback.setText("正在请求启动 GPT-SoVITS v3 共享服务。")
             return
         try:
             interpreter, base_home = _tts_python()
@@ -1187,8 +1231,8 @@ class Dashboard(QMainWindow):
         self.tts_server.setWorkingDirectory(str(ENGINE_ROOT))
         self.tts_server.start(str(interpreter), [str(ENGINE_ROOT / "api_v2.py"),
                                                   "-a", "127.0.0.1", "-p", "9880", "-c", str(config)])
-        self.tts_feedback.setText("正在加载 v2Pro 模型；首次启动可能需要几十秒。")
-        self._log("正在启动 GPT-SoVITS v2Pro…")
+        self.tts_feedback.setText("正在加载 GPT-SoVITS 模型，首次启动可能需要几十秒。")
+        self._log("正在启动 GPT-SoVITS…")
         self.refresh_home_voice_status()
 
     def _ensure_voice(self):
@@ -1363,6 +1407,8 @@ class Dashboard(QMainWindow):
         self.pages.setCurrentIndex(index)
         if index == PAGE_STREAM:
             self.chat_stream.refresh(force=True)
+        if index == PAGE_PLUGINS:
+            self._refresh_skill_summary()
         if index == PAGE_VOICE and self.home_mic.count() == 0:
             self.refresh_home_devices()
         for i, button in enumerate(self.nav):
@@ -1374,20 +1420,44 @@ class Dashboard(QMainWindow):
     def save_qq(self) -> bool:
         temporary = QQ_SETTINGS_FILE.with_suffix(".tmp")
         try:
-            data = asdict(replace(QqSettings.load(),
+            previous = QqSettings.load()
+            selected = replace(previous,
                 ws_url=self.ws_url.text().strip(),
                 allowed_private_ids=frozenset(_ids(self.private_ids.text())),
                 initial_l0_private_ids=frozenset(_ids(self.initial_l0_private_ids.text())),
                 allowed_group_ids=frozenset(_ids(self.group_ids.text())),
-                voice_private_ids=frozenset(_ids(self.voice_private_ids.text())),
-                voice_group_ids=frozenset(_ids(self.voice_group_ids.text())),
+                private_voice_enabled=self.private_voice_enabled.isChecked(),
+                group_voice_enabled=self.group_voice_enabled.isChecked(),
                 private_cooldown_seconds=self.private_cooldown.value(),
                 private_max_reply_parts=self.private_reply_parts.value(),
                 group_cooldown_seconds=self.group_cooldown.value(),
                 private_max_replies_per_hour=self.private_hourly.value(),
                 group_max_replies_per_hour=self.group_hourly.value(),
                 quiet_seconds=self.quiet_seconds.value(),
-            ))
+            )
+            # Starting the bridge also runs this method. Leave an unchanged
+            # linked allowlist in its original location.
+            if (selected == previous and not self.qq_token.text().strip()
+                    and Paths.current().settings_source(QQ_SETTINGS_FILE) != QQ_SETTINGS_FILE):
+                self.qq_feedback.setText("正在沿用原 QQ 设置。")
+                return True
+            data = asdict(selected)
+            # Retire per-account voice lists from old local configurations.
+            data.pop("voice_private_ids", None)
+            data.pop("voice_group_ids", None)
+            # Removing a group from the allowlist also retires its dependent
+            # participation settings; otherwise the saved config cannot reload.
+            allowed_groups = set(data["allowed_group_ids"])
+            for key in ("passive_group_ids", "group_ambient_ids"):
+                data[key] = sorted(set(data[key]) & allowed_groups)
+            focus_groups = []
+            for name, members in data["focus_groups"]:
+                kept = [member for member in members
+                        if not member.startswith("group:")
+                        or int(member.split(":", 1)[1]) in allowed_groups]
+                if kept:
+                    focus_groups.append({"id": name, "sessions": kept})
+            data["focus_groups"] = focus_groups
             for key, value in data.items():
                 if isinstance(value, (set, frozenset)):
                     data[key] = sorted(value)
@@ -1625,7 +1695,21 @@ class Dashboard(QMainWindow):
         self.memory_service_state.setText("服务状态：可连接" if memory_online else "服务状态：未连接")
         self.tts_home_state.setText("GPT-SoVITS：可连接" if tts_online else "GPT-SoVITS：未连接")
         snow_online = _port_open(SNOWLUMA_WEBUI.toString())
-        onebot_online = _port_open(self.ws_url.text() if hasattr(self, "ws_url") else QqSettings().ws_url)
+        endpoint = self.ws_url.text().strip() if hasattr(self, "ws_url") else QqSettings().ws_url
+        onebot_online = _port_open(endpoint)
+        try:
+            port = urlparse(endpoint).port
+        except ValueError:
+            port = None
+        onebot = f"OneBot {port}" if port else "OneBot"
+        if snow_online:
+            state = f"{onebot} 可访问" if onebot_online else f"等待 {onebot}"
+            snow_status = (f"服务已启动 · {state}", True)
+        else:
+            snow_status = ((f"{onebot} 可访问 · WebUI 未连接", True) if onebot_online else ("未连接", False))
+        models = Paths.current().models_root
+        stt_ready = all((models / name).is_file() for name in (
+            "model.int8.onnx", "tokens.txt", "silero_vad.onnx"))
         bridge_managed = self.bridge.state() != QProcess.ProcessState.NotRunning
         if self._auto_bridge_pending and onebot_online:
             self._auto_bridge_pending = False
@@ -1636,17 +1720,16 @@ class Dashboard(QMainWindow):
         self.bridge_state.setText("QQ 桥接：已连接" if self._bridge_connected else
                                   ("QQ 桥接：运行中，等待登录/连接" if bridge_managed else "QQ 桥接：未由控制台运行"))
         progress = "   ·   等待 OneBot 后自动连接" if self._auto_bridge_pending else ""
-        self.service_state.setText(f"WebUI {'可连接' if snow_online else '未连接'}   ·   OneBot 端口 {'可连接' if onebot_online else '未连接'}{progress}")
+        self.service_state.setText(f"WebUI {'可连接' if snow_online else '未连接'}   ·   {onebot} {'可连接' if onebot_online else '未连接'}{progress}")
         self.snow_button.setText("停止 SnowLuma" if self.snowluma.state() != QProcess.ProcessState.NotRunning else "启动 SnowLuma")
         self.bridge_button.setText("停止 QQ 桥接" if bridge_managed else "启动 QQ 桥接")
         plugin_status = {
-            "snowluma": ("已连接 · OneBot 可用", True) if snow_online and onebot_online else
-                         (("WebUI 可连接 · OneBot 未就绪", False) if snow_online else ("未连接", False)),
+            "snowluma": snow_status,
             "qq_bridge": ("已连接", True) if self._bridge_connected else
                          (("运行中 · 等待连接", False) if bridge_managed else ("未运行", False)),
             "sensevoice": ("语音交互运行中", True) if voice_active else
-                          (("模型目录已就绪 · 尚未运行", False) if Paths.current().models_root.is_dir()
-                           else ("模型目录未找到", False)),
+                          (("识别模型已就绪 · 未监听", True) if stt_ready
+                           else ("识别模型文件不完整" if models.is_dir() else "模型目录未找到", False)),
             "gpt_sovits": ("本地服务运行中", True) if tts_online else ("本地服务未连接", False),
             "memory": ("本机服务运行中", True) if memory_online else ("本机服务未连接", False),
         }
@@ -1681,6 +1764,7 @@ class Dashboard(QMainWindow):
                 self._tray_hint_shown = True
             return
         self._closing = True
+        self.schedule_driver.shutdown()
         self.chat_page.shutdown()
         self.timer.stop()
         self.log_timer.stop()
@@ -1697,8 +1781,8 @@ QWidget#streamPage, QWidget#streamMain, QWidget#streamContent, QScrollArea#strea
 QWidget { font-family: 'Microsoft YaHei UI'; font-size: 13px; }
 QFrame#sidebar { background: #192338; color: #eef2fa; }
 QFrame#sidebar QLabel { color: #c4cede; background: transparent; }
-QFrame#sidebar QLabel#brand { color: white; font-size: 25px; font-weight: 700; }
-QFrame#sidebar QLabel#subbrand { color: #8197b8; font-size: 10px; letter-spacing: 1px; }
+QFrame#sidebar QLabel#brand { color: white; font-size: 23px; font-weight: 700; }
+QFrame#sidebar QLabel#subbrand { color: #a9b9d5; font-size: 12px; letter-spacing: 1px; }
 QFrame#sidebar QLabel#navGroup { color: #8799b7; font-size: 10px; font-weight: 700; padding-left: 12px; }
 QFrame#sidebar QLabel#sidebarService { color: #cbd7e9; font-size: 12px; }
 QFrame#sidebar QLabel#serviceDot { color: #70819e; font-size: 16px; }
@@ -1777,8 +1861,11 @@ QStatusBar { background: #f4f6fa; color: #66758b; }
 
 
 def main() -> None:
+    from memory_startup import ensure_memory_startup
+    memory_startup_error = ensure_memory_startup()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(__version__)
     app.setApplicationDisplayName(APP_NAME)
     app.setWindowIcon(app_icon())
     # Qt's offscreen plugin and some minimal Windows installations do not
@@ -1788,6 +1875,9 @@ def main() -> None:
         QFontDatabase.addApplicationFont(str(font_file))
     window = Dashboard()
     window.show()
+    if memory_startup_error:
+        window._log(memory_startup_error)
+        window.statusBar().showMessage(memory_startup_error, 15000)
     if "--arm-demo" in sys.argv:
         window._ensure_voice().one_shot_enabled.setChecked(True)
     if "--start-services" in sys.argv:

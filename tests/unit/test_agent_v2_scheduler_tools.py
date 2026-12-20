@@ -4,7 +4,8 @@ import unittest
 from zhuangfy.agent_v2.scheduler import SchedulerConfig, UnifiedTurnScheduler
 from zhuangfy.agent_v2.turn_trigger import TurnEvent
 from zhuangfy.agent_v2.tools import build_builtin_registry
-from zhuangfy.agent_v2.runtime import AgentCycleEngine, AuthorizedToolRegistry, ToolBinding, _search_relation
+from zhuangfy.agent_v2.runtime import AgentCycleEngine, AuthorizedToolRegistry, ToolBinding
+from zhuangfy.agent_v2.tool_policy import _search_relation
 from zhuangfy.agent_v2.planner import PlanDecision
 
 

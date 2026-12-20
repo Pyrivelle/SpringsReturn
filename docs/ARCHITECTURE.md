@@ -1,4 +1,10 @@
-# ZhuangFY 当前架构
+# SpringsReturn 当前架构
+
+**2026-12-15 · v0.5.0**　[对话核心、默认桌面宿主与插件边界](architecture/v0.5.0.md) 记录本轮实现和验收。`src/zhuangfy/application/` 提供无 Qt 的共同对话流程。Qt 仍负责托盘、设备、服务管理和到期轮询。下文保留之前的架构背景及实验分支说明。
+
+2026-11-22 设计补充：[统一记忆服务：签名隔离、能力分配与 ZhuangFY 替换实施方案](architecture/unified-memory-signature-plan.md)。这是待实施方案；本轮未切换运行服务或迁移数据库。
+
+2026-11-21 更新：长期记忆实现已迁入独立包 [`packages/memory-service`](../packages/memory-service/README.md)。`src/zhuangfy/memory` 保留兼容导入与服务入口，关系扩展仍在 SpringsReturn，独立包不再直接依赖 `relationship` 或项目 `Paths`。新增 v2 统一查询、原始对话分块索引和本地 HTTP Embedding；旧 v1 协议保留。当前运行服务尚未重启，DSH 尚未接入。
 
 状态基准：2026-10-27。项目仓库为 `https://github.com/Pyrivelle/SpringsReturn.git`。本文区分 `main` 与尚未合并的 PR #54；代码是最终依据，运行状态以每次本机检查为准。[当前交接](HANDOFF.md) 记录具体工作树与测试。`docs/architecture/` 中的专题文档可作设计背景，其中有些早期“尚未接入”描述已经过时。
 
@@ -6,6 +12,8 @@
 
 | 位置 | 当前职责 | 主要入口或类 |
 | --- | --- | --- |
+| `src/zhuangfy/application/` | 轮次快照、能力选择、规划和回复、投递确认、定时选择、临时文字会话 | `TurnCoordinator`、`TurnPolicy`、`DeliveryProgress`、`DueScheduler`、`TextSession` |
+| `plugins/skills/` | 显式授权的 QQ 工具插件，桌面管理页仅读配置和清单 | `text_stats`、`web_search` |
 | `src/zhuangfy/core/` | 基础情绪状态；PR #54 另加入跨入口近期上下文 | `emotion.py`；PR #54 的 `recent_context.py` |
 | `src/zhuangfy/llm/` | 供应商、模型目录、候选路由和连接测试 | `providers.py`、`routes.py`、`model_registry.py` |
 | `src/zhuangfy/persona/`、`resources/personas/` | 角色包、稳定行为规则、关系表达建议 | `packs.py`、`character_core_v2.py` |
@@ -16,7 +24,7 @@
 | `SenseVoice/` | 尚在运行的 Qt 控制台、语音窗、文字对话、QQ 桥接与兼容入口 | `dashboard.py`、`gui.py`、`chat_worker.py`、`qq_bridge.py`、`chat_stream.py` |
 | `src/zhuangfy/engine_fusion/`、`SenseVoice/hybrid_qq_bridge.py` | **仅 PR #54**：经核验 QQ 宿主、共享上下文、IPC 和原生 Maisaka Worker | `SharedContextProvider`、`Envelope`、`NativeMaisakaAdapter`、`HybridQQBridge` |
 
-`pyproject.toml` 要求 Python ≥3.12，`zhuangfy` 命令进入 `src/zhuangfy/bootstrap.py`，其当前仍导入 `SenseVoice/dashboard.py`。Windows 常用入口 `SenseVoice/启动界面.cmd` 会按本地记忆运行配置选择 `scripts/windows/start-memory-enabled.ps1` 或直接启动 Dashboard。`Paths.current()` 统一确定项目、`resources/`、旧 `SenseVoice/`、外部引擎与数据目录。默认新数据在 `data/`，旧运行数据仍可位于 `SenseVoice/`；设置 `storage_location.json` 后分别用指定位置的 `data/` 与 `legacy/`。文件位置改变不能理解为数据库已自动迁移。
+Python 要求 3.12+。`SpringsReturn.cmd`、`springsreturn` 和 `zhuangfy` 统一进入 `src/zhuangfy/__main__.py`。默认的 `desktop` 通过 `bootstrap.py` 加载 `SenseVoice/dashboard.py`。`check` 和 `chat` 可独立运行。旧入口 `SenseVoice/启动界面.cmd` 仍会按本地记忆运行配置选择 `scripts/windows/start-memory-enabled.ps1` 或直接启动 Dashboard。直接运行 Dashboard 时，`SenseVoice/memory_startup.py` 也会读取本地记忆配置、调用同一启动脚本的 `-ServiceOnly` 模式，并为当前桌面进程设置记忆客户端环境。正常启动脚本已经设置环境时不会重复调用。启动失败会在控制台显示提示，服务的详细错误见本地日志。`Paths.current()` 统一确定项目、`resources/`、旧 `SenseVoice/`、外部引擎与数据目录。默认新数据在 `data/`，旧运行数据仍可位于 `SenseVoice/`。设置 `storage_location.json` 后分别用指定位置的 `data/` 与 `legacy/`。数据库需单独迁移。
 
 SnowLuma 提供 OneBot WebSocket，ZhuangFY 为客户端；GPT-SoVITS 提供独立本地语音合成。它们位于仓库外的相邻目录或由 `ZHUANGFY_*_DIR` 指定。API 供应商是外部服务，密钥在忽略的 `.env.local` 等本地配置。PR #54 的 MaiBot 位于 `third_party/MaiBot` 子模块，固定提交 `062d45cf8bd4272ac57d7ec03fcf405e5a458211`，有独立环境和忽略的 `.maisaka-hybrid-preview/` 配置/数据库。不要把上游历史库或模型输出作为 ZhuangFY 可信身份资料。
 

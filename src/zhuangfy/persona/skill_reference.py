@@ -5,7 +5,6 @@ keyword route can select files, and the third-party Skill is never executed.
 """
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,9 +36,7 @@ class CharacterSkillRead:
 
 
 def skill_root() -> Path:
-    override = os.environ.get("ZHUANGFY_CHARACTER_SKILL_DIR", "").strip()
-    return (Path(override).expanduser() if override else
-            Paths.current().project_root.parent / "zhuang-fangyi-skill")
+    return Paths.current().character_skill_root
 
 
 def skill_available(*, root: Path | None = None) -> bool:

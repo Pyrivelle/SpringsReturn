@@ -1,6 +1,6 @@
 <img src="resources/images/zhuangfy.png" alt="ZhuangFY 图标" width="100" align="left">
 
-# ZhuangFY
+# SpringsReturn v0.5.0
 
 以所念为种，待理想成花。
 
@@ -8,31 +8,59 @@
 
 ---
 
-## 项目介绍
-
-
-## 功能与开发状态
+SpringsReturn 是以庄方宜为角色的本地对话程序。桌面文字、语音和 QQ 共用对话骨架。Windows 默认启动 Qt 控制台，基础文字会话可以单独运行。Python 包名继续使用 `zhuangfy`。
 
 ## 快速开始
 
+本机已经建好环境时，双击根目录的 `SpringsReturn.cmd`。先在“模型管理”里配置回复模型。初次验证不需要模型、密钥、语音设备或 QQ 账号。
 
-## 技术架构
+```powershell
+.\SpringsReturn.cmd --version
+.\SpringsReturn.cmd check
+.\SpringsReturn.cmd desktop
+```
 
-## 开发文档
+配置好模型后，`.\SpringsReturn.cmd chat` 可在终端打开临时文字会话。输入 `/quit` 结束。工具插件、群聊、联网搜索和长期记忆各有独立的授权条件。
 
+已有引擎和模型时，可用本机 `config/local_paths.json` [直接关联已有资源](docs/architecture/v0.5.0.md#沿用现有安装)。修改关联后从系统托盘完整退出，再启动程序。
+
+### 从源码建立 Windows 环境
+
+首次获取 v0.5.0 时，在空的工作位置打开 PowerShell，检出本次重构分支。已有源码的用户可直接进入仓库根目录。
+
+```powershell
+git clone --branch refactor/springsreturn-v0.5.0 --single-branch https://github.com/Pyrivelle/SpringsReturn.git
+Set-Location .\SpringsReturn
+```
+
+使用 Python 3.12。先安装同仓库的独立记忆包，再以可编辑模式安装桌面程序。
+
+```powershell
+py -3.12 -m venv SenseVoice\.venv
+$py = '.\SenseVoice\.venv\Scripts\python.exe'
+& $py -m pip install -e .\packages\memory-service
+& $py -m pip install -e ".[desktop,memory-vector]" pytest pillow
+& $py -m pip check
+.\SpringsReturn.cmd check
+```
+
+只使用基础文字核心时，在独立环境中运行 `python -m pip install .` 和 `python -m zhuangfy check` 即可。核心安装包包含默认角色资源。Qt 控制台、QQ 桥接和示例工具插件随源码提供。
+
+### 源码范围
+
+仓库包含对话核心、Qt 桌面、QQ 桥接、[独立记忆服务](packages/memory-service/README.md)、示例插件和测试。SnowLuma、GPT-SoVITS、SenseVoice 模型以及角色音频需要自行准备。密钥、本机路径配置、账号、聊天记录和记忆库都留在本地。
+
+## 从哪里开始读
+
+- 从 [v0.5.0 架构与运行说明](docs/architecture/v0.5.0.md) 查看模块归属、插件接入、数据目录和 WebViewer 后续计划。
+- 需要了解项目背景时，先读 [从零理解 SpringsReturn](docs/SPRINGSRETURN-START-HERE.md)。
+- 学习技术栈与源码：读 [技术地图与代码阅读手册](docs/learning/TECHNICAL-MAP.md)。
+- 查看当前实现：读 [架构](docs/ARCHITECTURE.md)和[交接](docs/HANDOFF.md)，注意交接中的历史日期。
+- 实际使用：读 [用户指南](docs/user-guide/README.md)。
+- 修改项目：先读 [AGENTS.md](AGENTS.md)；角色规则见 [PROMPTS.md](docs/PROMPTS.md)。
+
+旧入口 `SenseVoice/启动界面.cmd` 仍可使用。PR #54 的原生 Maisaka Hybrid 保留在独立实验分支。本版本不自动迁移账号、历史数据或模型，也不接管正在运行的 QQ 桥接。
 
 ## 贡献与许可证
 
 本项目由作者有权授权的代码以 **GNU GPL v3.0** 发布，详见 [LICENSE](LICENSE)。复用的第三方代码及独立资源分别保留原作者声明与许可；详见 [第三方来源与发布边界](docs/development/third-party.md)。如需再分发，请按 GPLv3 保留相应版权和许可证声明、提供对应源码；外部模型权重、素材以及独立程序不因本项目许可证自动获得授权。
-
-## 正在开发：独立向量记忆库（实验阶段）
-
-新的 `src/zhuangfy/memory/` 已开始提供 SQLite + Qdrant Local 的人物隔离向量检索基础。**它还没有连接 QQ、语音或自动记忆提炼，也不会修改已有 Mem0 个人资料。**设计、安装与 Codex 后续开发目标见 [Memory Vector MVP](docs/architecture/memory-vector-mvp.md)。
-
-### 长期记忆研发路线（暂未接入现有聊天流程）
-
-- [M0：SQLite + Qdrant 向量记忆基础](docs/architecture/memory-vector-mvp.md)（PR #4）
-- [M1：统一人物身份与私聊 Timeline](docs/architecture/memory-identity-timeline.md)（PR #5）
-- [M2：可验证的 MemoryCurator 与后台反思](docs/architecture/memory-curator.md)（PR #6）
-
-M1/M2 目前只是独立运行的记忆内核，不会自动采集 QQ/桌面聊天，也尚未把提炼结果投影到 Qdrant；实际接入须另行完成身份验证、授权、模型路由和跨进程协调。

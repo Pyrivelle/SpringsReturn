@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from llm import (ROOT, LlmSettings, PROVIDERS, PROVIDER_BASE_URLS,
                  PROVIDER_DEFAULT_MODELS, PROVIDER_SUGGESTED_MODELS, load_settings)
+from branding import APP_NAME
 from model_catalog import ModelCatalogWorker
 from toggle_switch import ToggleSwitch
 from model_routes import (
@@ -25,12 +26,14 @@ from model_routes import (
     load_route_key, load_routes, save_route_key, save_routes,
 )
 from turn_planner import PlannerSettings
+from zhuangfy.llm import chatgpt_subscription as subscription
 
 
 class CandidateEditor(QFrame):
     def __init__(self, candidate: ModelCandidate, on_delete, on_move, parent=None):
         super().__init__(parent)
         self.route_id = candidate.id
+        self.original_candidate = candidate
         self.setFrameShape(QFrame.Shape.StyledPanel)
         outer = QVBoxLayout(self)
         header = QHBoxLayout()
@@ -52,6 +55,8 @@ class CandidateEditor(QFrame):
         self.provider = QComboBox()
         for name, label in PROVIDERS.items():
             self.provider.addItem(label, name)
+        if candidate.provider == subscription.PROVIDER:
+            self.provider.addItem("ChatGPT 订阅", subscription.PROVIDER)
         self.provider.setCurrentIndex(self.provider.findData(candidate.provider))
         self.base_url = QLineEdit(candidate.base_url)
         self.model = QComboBox()
@@ -60,7 +65,7 @@ class CandidateEditor(QFrame):
         self.model.lineEdit().setPlaceholderText("选择或输入模型 ID")
         self._model_choices = {}
         self._model_worker = None
-        self._set_model_choices(PROVIDER_SUGGESTED_MODELS[candidate.provider], candidate.model)
+        self._set_model_choices(PROVIDER_SUGGESTED_MODELS.get(candidate.provider, []), candidate.model)
         self.fetch_button = QPushButton("获取模型列表")
         model_row = QHBoxLayout()
         model_row.addWidget(self.model, 1)
@@ -78,7 +83,9 @@ class CandidateEditor(QFrame):
         form.addRow("模型列表", self.catalog_state)
         form.addRow("专用 API Key", self.key_edit)
         outer.addLayout(form)
-        self.base_url.setReadOnly(candidate.provider in PROVIDER_BASE_URLS)
+        self.base_url.setReadOnly(candidate.provider in PROVIDER_BASE_URLS or
+                                  candidate.provider == subscription.PROVIDER)
+        self.key_edit.setEnabled(candidate.provider != subscription.PROVIDER)
         self._update_secret_hint()
 
     def _update_secret_hint(self):
@@ -93,14 +100,17 @@ class CandidateEditor(QFrame):
 
     def _provider_changed(self):
         provider = self.provider.currentData()
-        self.base_url.setReadOnly(provider in PROVIDER_BASE_URLS)
-        if provider in PROVIDER_BASE_URLS:
+        self.base_url.setReadOnly(provider in PROVIDER_BASE_URLS or provider == subscription.PROVIDER)
+        self.key_edit.setEnabled(provider != subscription.PROVIDER)
+        if provider == subscription.PROVIDER:
+            self.base_url.setText(subscription.BASE_URL)
+        elif provider in PROVIDER_BASE_URLS:
             self.base_url.setText(PROVIDER_BASE_URLS[provider])
         else:
             self.base_url.setText("http://127.0.0.1:11434/v1")
         self._set_model_choices(
             self._model_choices.get((provider, self.base_url.text().rstrip("/")),
-                                    PROVIDER_SUGGESTED_MODELS[provider]),
+                                    PROVIDER_SUGGESTED_MODELS.get(provider, [])),
             PROVIDER_DEFAULT_MODELS.get(provider, ""),
         )
         self.catalog_state.setText("可从候选列表选择；也可获取供应商的实时模型列表。")
@@ -157,10 +167,13 @@ class CandidateEditor(QFrame):
             worker.deleteLater()
 
     def candidate(self) -> ModelCandidate:
+        original = self.original_candidate
+        same_model = (self.provider.currentData(), self.model.currentText().strip()) == (original.provider, original.model)
         return ModelCandidate(
             self.route_id, self.provider.currentData(),
             self.base_url.text().strip(), self.model.currentText().strip(),
             self.active.isChecked(),
+            reasoning_effort=original.reasoning_effort if same_model else "",
         ).validated()
 
 
@@ -266,7 +279,7 @@ class StageEditor(QWidget):
 class ModelRoutesDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("ZhuangFY · 分阶段 API 路由与容灾")
+        self.setWindowTitle(f"{APP_NAME} · 分阶段 API 路由与容灾")
         self.resize(760, 730)
         self.setMinimumSize(580, 530)
         layout = QVBoxLayout(self)

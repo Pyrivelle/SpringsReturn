@@ -1,4 +1,6 @@
-# ZhuangFY 使用与配置指南
+# SpringsReturn 使用与配置指南
+
+v0.5.0 推荐在根目录双击 `SpringsReturn.cmd`。终端运行 `.\SpringsReturn.cmd check` 可先验证基础对话流程。配置好回复模型后，`.\SpringsReturn.cmd chat` 可开启临时文字会话。[架构、入口和当前限制](../architecture/v0.5.0.md)
 
 ZhuangFY 在本机完成 VAD 与 SenseVoice 语音识别；开启自动回复后，只有唤醒后的识别文字会发给配置的模型服务，麦克风音频不会上传给该对话接口。
 
@@ -12,13 +14,10 @@ ZhuangFY 在本机完成 VAD 与 SenseVoice 语音识别；开启自动回复后
 
 ## 从源码首次运行（Windows）
 
-建议安装 Python 3.12，进入仓库的 `SenseVoice/` 目录后运行：
+参照[根目录安装说明](../../README.md)安装 Python 3.12、同仓库的记忆包和桌面依赖。基础文字聊天只需在“模型管理”中配置回复模型。需要语音识别时，再进入 `SenseVoice/` 目录运行以下命令。
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe download_models.py --sample
-.\.venv\Scripts\python.exe dashboard.py
 ```
 
 模型权重约 239 MB，下载脚本还会获取词表、VAD 模型和可选示例音频；下载后进行 SHA-256 校验，已校验的文件会复用。资源放在 `models/` 和 `samples/`，不纳入 Git。若无需“试用示例”按钮，可省略 `--sample`。VS Code 解释器选 `.venv\Scripts\python.exe`。`启动界面.cmd` 和 `启动LLM测试.cmd` 在完成上述环境安装后可直接双击使用。
@@ -65,13 +64,13 @@ QQ 白名单私聊也可直接发送一张图片，附上一句问题或只发�
 
 ## QQ 消息桥接（SnowLuma）
 
-SnowLuma 独立安装在 `C:\CProj\Airi\SnowLuma\v2.0.3`，不进入 ZhuangFY 仓库；可双击 `C:\CProj\Airi\SnowLuma\启动SnowLuma.cmd` 启动。它把 Windows QQ 转成 OneBot v11；`qq_bridge.py` 是 ZhuangFY 自己的客户端，用正向 WebSocket 接收事件并调用现有 `llm.chat` 回复。SnowLuma 原生 Windows 部署需要本机 NTQQ，首次登录由你在 QQ 窗口扫码；SnowLuma WebUI 默认位于 `http://127.0.0.1:5099/`，OneBot WebSocket 默认 `ws://127.0.0.1:3001/`。在 WebUI 中为机器人账号开启 **WebSocket 服务端**，角色选择 `Universal`，使事件与发送动作共用连接。WebUI 初次启动会给出临时管理员密码，本机首次启动日志在 `C:\CProj\Airi\SnowLuma\snowluma.out.log`；登录后按页面完成协议确认。不要把密码、OneBot token 或 QQ 登录信息提交到仓库。
+SnowLuma 需要独立安装。通过[资源关联](../architecture/v0.5.0.md#沿用现有安装)指定包含 `index.mjs` 的安装目录，或在安装包中运行 `启动SnowLuma.cmd`。它把 Windows QQ 转成 OneBot v11；`qq_bridge.py` 是 ZhuangFY 自己的客户端，用正向 WebSocket 接收事件并调用现有 `llm.chat` 回复。SnowLuma 原生 Windows 部署需要本机 NTQQ，首次登录由你在 QQ 窗口扫码；SnowLuma WebUI 默认位于 `http://127.0.0.1:5099/`，OneBot WebSocket 默认 `ws://127.0.0.1:3001/`。在 WebUI 中为机器人账号开启 **WebSocket 服务端**，角色选择 `Universal`，使事件与发送动作共用连接。在首次启动日志里查看 WebUI 临时管理员密码，登录后按页面完成协议确认。不要把密码、OneBot token 或 QQ 登录信息提交到仓库。
 
 从 `qq_settings.example.json` 复制为本机 `qq_settings.json`，通常在 `allowed_private_ids` 填允许私聊机器人的 QQ 号。若确实需要所有 QQ 用户均可私聊，可明确设置 `allow_all_private: true`（默认 `false`）；私聊白名单和群白名单均为空且未开启此选项时，桥接程序会拒绝启动。开放私聊时需考虑 API 消耗、刷屏限流和隐私风险；首次真实 QQ 私聊才会建立人物身份，添加白名单不会触发。启用 QQ Memory Service 后默认本地保存已准入私聊的**文本消息**（Memory Service 的 `ZHUANGFY_MEMORY_QQ_AUTO_TIMELINE` 默认为 `1`）。首次私聊会建档，先前已关联但从未设置 Timeline 的 QQ 身份也可自动使用该策略；曾撤销或执行 `/forget_me` 的用户不会被静默重新授权。若不希望自动存储，可在 Memory Service 进程中设置 `ZHUANGFY_MEMORY_QQ_AUTO_TIMELINE=0`。应预先向私聊者说明保存政策和 `/forget_me` 删除入口；图片文件不属于本期完整文本归档。云端长期记忆提炼 (`curation`) 必须另由管理员逐人批准，避免大量陌生私聊产生额外模型费用。所有首次 QQ 私聊默认采用保守 L0 表达，关系等级提升仍需另外授权。`allowed_group_ids` 也是显式白名单，默认关闭群聊；启用的群只响应 **@机器人** 的文字消息，不主动插话。若 SnowLuma WebSocket 配置了 token，把 `SNOWLUMA_ACCESS_TOKEN=...` 加到本机 `.env.local`；它与模型 API Key 分开，程序仅用于 WebSocket 鉴权。然后启动 SnowLuma 与机器人 QQ，在本目录双击 `启动QQ桥接.cmd`。先用白名单里的另一个 QQ 号私聊发送“你好”，确认收到回复。QQ 对话的短期历史按发送者隔离。
 
 默认把 1.2 秒内连续发来的短消息合并成一轮；私聊同一发送者的回复间隔至少 5 秒、每小时最多 30 次；群聊同一群至少间隔 12 秒、每小时最多 8 次。消息 ID 去重，所有 QQ 回复全局间隔至少 1.2 秒，单轮最多发一条消息。限额内的短时间后续消息会等待合并；达到小时上限时本轮不回复。桥接不会在群里随机主动发言，也不会在投递结果不明时自动重发，以免重复刷屏。这些阈值都可在 `qq_settings.json` 调整。QQ 文字会发给当前配置的对话模型服务；请只将愿意用于模型对话的账号和群加入白名单。
 
-可选的 `voice_private_ids` 只能填已经在私聊白名单内的 QQ 号，也可在控制台“QQ · SnowLuma”的“语音回复 QQ 号”填写。留空时只有文字。开启后，已启用的思考模型会在每轮给出 `text`/`voice` 建议；短回复（最多 160 字）才有机会用本机 GPT-SoVITS 合成 WAV，经 SnowLuma 的 OneBot `record` 消息段发出。群聊、长回复、思考未启用或信心不足时仍发文字；合成失败时改发文字。语音和文字共用同一套限速，发送结果不明时不会补发，以免重复。需要先在“语音交互”页面选好本地模型、参考片段并启动 9880 服务，保存 QQ 配置后重启桥接。QQ 收到的语音消息目前不会转写；这里只增加语音**输出**。
+`private_voice_enabled` 和 `group_voice_enabled` 分别控制已准入私聊、白名单群聊的语音回复，默认开启；也可在控制台“平台连接”中分别调整。语音不再按单个 QQ 号或群号另外授权。群聊是否触发回复仍遵守 @ 与被动参与规则；触发后，本轮明确请求语音或 Planner 选择语音时，短回复（最多 160 字）可用本机 GPT-SoVITS 合成 WAV，经 SnowLuma 的 OneBot `record` 消息段发出。私聊也可明确请求语音或由 Planner 选择。长回复仍发文字；私聊合成失败回退文字，群聊合成失败则取消本次投递，避免违背群内的语音选择。语音和文字共用同一套限速，发送结果不明时不会补发，以免重复。需要先在“语音交互”页面选好本地模型、参考片段并启动 9880 服务，保存 QQ 配置后重启桥接。QQ 收到的语音消息目前不会转写；这里只增加语音**输出**。
 
 不用登录真实 QQ 也能先验证接入层：运行 `.\.venv\Scripts\python.exe -m unittest -v test_qq_bridge.py`，测试会在本机模拟 OneBot 连接、消息事件和回复动作，不调用真实 QQ 或模型。
 
@@ -79,7 +78,7 @@ SnowLuma 独立安装在 `C:\CProj\Airi\SnowLuma\v2.0.3`，不进入 ZhuangFY �
 
 双击 `启动界面.cmd` 打开 PySide6 控制台，或运行 `python dashboard.py`。总览显示模型、长期记忆、SnowLuma WebUI、OneBot 本机端口和由控制台启动的桥接进程状态；端口“可连接”只表示端口开放，不等于 QQ 已登录或 OneBot 已完成鉴权。
 
-“模型与人格”可以直接设置供应商、API 地址、模型 ID、密钥、提示词和长期记忆，并从供应商获取模型列表。密钥只写入本机 `.env.local`，保存后不回显；“文字对话测试”和“长期记忆管理”仍打开原有窗口。“QQ · SnowLuma”可保存 OneBot 地址、Token、私聊/群聊白名单和回复频率，启动或停止由控制台管理的 SnowLuma 与 QQ 桥接，并在浏览器打开 SnowLuma 自带的配置页面。默认勾选“启动 SnowLuma 后自动连接”：控制台每三秒检查本机 OneBot 端口，开放后自动启动桥接；桥接自身在 QQ 未就绪、断线或鉴权失败时每五秒重试。首次仍需在 WebUI 登录 QQ、启用 OneBot WebSocket 服务端，并设置与界面一致的 Token。WebUI (`5099`) 用来配置服务，OneBot (`3001`) 用来传送消息，不需要日常手动点击两次。SnowLuma 安装仍在 `C:\CProj\Airi\SnowLuma\v2.0.3`，不进入本仓库。从系统托盘选择退出时会停止由控制台启动的服务；从独立启动脚本运行的服务由其原窗口管理。QQ 桥接在启动时读取配置，修改后需重启桥接生效。
+“模型与人格”可以直接设置供应商、API 地址、模型 ID、密钥、提示词和长期记忆，并从供应商获取模型列表。密钥只写入本机 `.env.local`，保存后不回显；“文字对话测试”和“长期记忆管理”仍打开原有窗口。“QQ · SnowLuma”可保存 OneBot 地址、Token、私聊/群聊白名单和回复频率，启动或停止由控制台管理的 SnowLuma 与 QQ 桥接，并在浏览器打开 SnowLuma 自带的配置页面。默认勾选“启动 SnowLuma 后自动连接”：控制台每三秒检查本机 OneBot 端口，开放后自动启动桥接；桥接自身在 QQ 未就绪、断线或鉴权失败时每五秒重试。首次仍需在 WebUI 登录 QQ、启用 OneBot WebSocket 服务端，并设置与界面一致的 Token。WebUI (`5099`) 用来配置服务，OneBot (`3001`) 用来传送消息，不需要日常手动点击两次。从系统托盘选择退出时会停止由控制台启动的服务；从独立启动脚本运行的服务由其原窗口管理。QQ 桥接在启动时读取配置，修改后需重启桥接生效。
 
 控制台现在有系统托盘图标。点击窗口右上角关闭按钮会把控制台收起到托盘，语音和 QQ 服务继续运行；从托盘菜单可重新打开控制台、打开语音窗口、查看运行过程，或选择“退出 ZhuangFY”真正结束并停止由控制台启动的服务。侧栏与托盘的“重启连接”会在当前界面内重启由控制台管理的 QQ 桥接与 GPT-SoVITS 服务，使它们重新读取本地设置；SnowLuma 保持登录。独立启动的服务不会由此重启，UI Python 代码更新仍须完整退出后重开。系统没有托盘时，关闭窗口仍按原方式退出。
 
@@ -105,17 +104,17 @@ SnowLuma 独立安装在 `C:\CProj\Airi\SnowLuma\v2.0.3`，不进入 ZhuangFY �
 
 ## 命令行试用
 
-在 PowerShell 中进入本目录：
+在仓库根目录打开 PowerShell。以下命令假定 `samples` 内已有 `zh.wav`，可换成自己的音频路径。
 
 ```powershell
-cd C:\CProj\Airi\ZhuangFY\SenseVoice
+Set-Location .\SenseVoice
 $env:PYTHONIOENCODING = 'utf-8'
 .\.venv\Scripts\python.exe .\recognize.py --file .\samples\zh.wav --language zh
 .\.venv\Scripts\python.exe .\recognize.py --list-devices
 .\.venv\Scripts\python.exe .\recognize.py --record --seconds 6 --device 1 --language zh
 ```
 
-`--device 1` 在这台电脑上是默认的 Realtek 麦克风阵列。设备编号可能随插拔或系统设置改变，请以 `--list-devices` 的最新结果为准。命令行录音启动后立即说话，六秒后显示结果。模型在 CPU 上运行；第一次识别需要加载模型，可能比后续调用慢。
+`--device 1` 是示例设备编号。设备编号可能随插拔或系统设置改变，请以 `--list-devices` 的最新结果为准。命令行录音启动后立即说话，六秒后显示结果。模型在 CPU 上运行；第一次识别需要加载模型，可能比后续调用慢。
 
 ## 代码路线
 
@@ -215,24 +214,27 @@ $env:PYTHONIOENCODING = 'utf-8'
 
 ### GPT-SoVITS v2Pro 专属语音（可选）
 
-引擎独立安装于 `C:\CProj\Airi\GPT-SoVITS`，使用[官方 GPT-SoVITS v2Pro 发布版本](https://github.com/RVC-Boss/GPT-SoVITS/releases/tag/20250606v2pro)；源码、Python 环境与权重不纳入 ZhuangFY 仓库。语音引擎保存为 GPT-SoVITS 后，重新打开控制台会自动启动本机 API 服务；保存语音设置时若服务未运行，也会尝试启动。服务默认监听 `127.0.0.1:9880`，首次加载模型可能需要几十秒。Windows 上为避开虚拟环境启动器的路径解析错误，控制台会在 GPT-SoVITS 的 `.venv/Scripts` 中准备一个同版本的 `python-gpt-sovits.exe`；它仍使用该虚拟环境中的依赖，需要原始 Python 安装的运行库。控制台“语音交互”页面仍可手动启停由它启动的服务；若端口上已有独立启动的服务，则直接复用，不重复启动。未配置参考音频时仍使用 Windows 系统语音。若要切换，选择清晰的 5–10 秒 WAV/MP3/FLAC 片段，准确填写其台词，再将引擎设为“GPT-SoVITS v2Pro”并保存。参考音频的使用需符合其来源许可。
+独立安装 GPT-SoVITS，可使用[官方 GPT-SoVITS v2Pro 发布版本](https://github.com/RVC-Boss/GPT-SoVITS/releases/tag/20250606v2pro)；源码、Python 环境与权重不纳入 ZhuangFY 仓库。语音引擎保存为 GPT-SoVITS 后，重新打开控制台会自动启动本机 API 服务；保存语音设置时若服务未运行，也会尝试启动。服务默认监听 `127.0.0.1:9880`，首次加载模型可能需要几十秒。Windows 上为避开虚拟环境启动器的路径解析错误，控制台会在 GPT-SoVITS 的 `.venv/Scripts` 中准备一个同版本的 `python-gpt-sovits.exe`；它仍使用该虚拟环境中的依赖，需要原始 Python 安装的运行库。控制台“语音交互”页面仍可手动启停由它启动的服务；若端口上已有独立启动的服务，则直接复用，不重复启动。未配置参考音频时仍使用 Windows 系统语音。若要切换，选择清晰的 5–10 秒 WAV/MP3/FLAC 片段，准确填写其台词，再将引擎设为“GPT-SoVITS v2Pro”并保存。参考音频的使用需符合其来源许可。
 
 “本地模型”下拉框会扫描官方 v2Pro 底模，以及本机已经成对训练出的 GPT/SoVITS 权重；每套训练实验显示最新的轮次。选择“庄方宜 · 已训练”会自动填入已核对的参考音频和台词。**训练权重并不取代参考片段**：当前使用的 GPT-SoVITS v2Pro `/tts` 接口要求 `ref_audio_path`，参考录音还会影响音色细节与语气；`prompt_text` 在接口中可选，但程序要求准确台词以保持稳定的推理效果。正常使用庄方宜模型时不必反复选择，程序会填好这两个字段。换成官方底模或其他训练模型时，需自行选参考片段。点击“应用模型与语音设置”后，若本地服务正在运行，界面会直接调用其权重切换接口；未运行时写入启动配置。系统语音发音人选择已从界面收起，系统语音仍作为备用引擎；“播报测试”会走当前选定的引擎。
 
-本机庄方宜音频位于 `C:\CProj\Airi\zhaungfyvoice`（沿用现有目录拼写）。`tools/prepare_voice_dataset.py` 从[华法琳 Wiki 的庄方宜台词页](https://warfarin.wiki/cn/operators/zhuang-fangyi#dialogue)按文件名匹配台词，将 MP3 转为 32 kHz、单声道、16 位 WAV，生成 `prepared/manifest.csv` 供人工校对及 `prepared/training.list` 供官方训练脚本读取。原 MP3 保留。当前按时长仅把 1–20 秒的条目列入训练；长台词需要先切分并校对对应子句，过短条目不使用。下载的原始语音、转换文件、台词清单和训练权重均留在 Git 仓库外。
+将获准使用的角色音频放在仓库外，使用 `voice_training` 或 `ZHUANGFY_VOICE_TRAINING_DIR` 指向该目录。`tools/prepare_voice_dataset.py` 从[华法琳 Wiki 的庄方宜台词页](https://warfarin.wiki/cn/operators/zhuang-fangyi#dialogue)按文件名匹配台词，将 MP3 转为 32 kHz、单声道、16 位 WAV，生成 `prepared/manifest.csv` 供人工校对及 `prepared/training.list` 供官方训练脚本读取。原 MP3 保留。当前按时长仅把 1–20 秒的条目列入训练；长台词需要先切分并校对对应子句，过短条目不使用。下载的原始语音、转换文件、台词清单和训练权重均留在 Git 仓库外。
 
-需要重新准备或微调时，在 `SenseVoice` 目录使用 GPT-SoVITS 的 Python 环境：
+需要重新准备或微调时，在 `SenseVoice` 目录使用 GPT-SoVITS 的 Python 环境。请把示例中的引擎和音频路径替换为本机路径。
 
 准备脚本额外使用 `beautifulsoup4` 与 `imageio-ffmpeg`；在新的引擎环境中先安装这两个包。
 
 ```powershell
-& 'C:\CProj\Airi\GPT-SoVITS\.venv\Scripts\python.exe' tools\prepare_voice_dataset.py 'C:\CProj\Airi\zhaungfyvoice'
-& 'C:\CProj\Airi\GPT-SoVITS\.venv\Scripts\python.exe' tools\train_zhuangfy_v2pro.py prepare
-& 'C:\CProj\Airi\GPT-SoVITS\.venv\Scripts\python.exe' tools\train_zhuangfy_v2pro.py train
-& 'C:\CProj\Airi\GPT-SoVITS\.venv\Scripts\python.exe' tools\train_zhuangfy_v2pro.py activate
+$env:ZHUANGFY_GPT_SOVITS_DIR = 'D:\Engines\GPT-SoVITS'
+$env:ZHUANGFY_VOICE_TRAINING_DIR = 'D:\Resources\voice'
+$enginePython = Join-Path $env:ZHUANGFY_GPT_SOVITS_DIR '.venv\Scripts\python.exe'
+& $enginePython tools\prepare_voice_dataset.py $env:ZHUANGFY_VOICE_TRAINING_DIR
+& $enginePython tools\train_zhuangfy_v2pro.py prepare
+& $enginePython tools\train_zhuangfy_v2pro.py train
+& $enginePython tools\train_zhuangfy_v2pro.py activate
 ```
 
-预处理数据和日志位于 `C:\CProj\Airi\GPT-SoVITS\logs\zhuangfangyi_v2pro`；训练完成的小模型位于引擎目录的 `SoVITS_weights_v2Pro` 与 `GPT_weights_v2Pro`。`activate` 将最新一对权重写入本机 API 配置，并用已匹配的参考音频及台词启用语音窗口。`manifest.csv` 的台词来自网页，建议在增加长台词切分或再次训练前听录音核对。
+预处理数据和日志位于引擎目录下的 `logs\zhuangfangyi_v2pro`。训练完成的小模型位于引擎目录的 `SoVITS_weights_v2Pro` 与 `GPT_weights_v2Pro`。`activate` 将最新一对权重写入本机 API 配置，并用已匹配的参考音频及台词启用语音窗口。`manifest.csv` 的台词来自网页，建议在增加长台词切分或再次训练前听录音核对。
 
 新引擎保持现有分段播报。每段向本机 `/tts` 发送文字、参考音频路径和台词，再播放返回的 WAV；当前段开始播放时会立即请求下一段，并在内存中最多预存一段。合成语音和一次性演示 WAV 均由后台 PortAudio 输出线程播放，避免 Qt 媒体播放器在主界面线程中阻塞；演示的段落位置仍由界面定时更新。打断会中止请求、停止播放并清除预存音频。等待合成时界面显示已等待秒数；请求最长等待 25 秒，超时、服务不可用或返回格式错误时自动退回系统语音，文字回复仍可查看，控制台会记录每段的合成耗时和失败原因。当前使用非流式分段合成，首字延迟取决于本机模型速度；如果下一段生成时间长于当前段播放时间，段间仍会有等待。设置保存在被 Git 忽略的 `gpt_sovits_settings.json`。
 

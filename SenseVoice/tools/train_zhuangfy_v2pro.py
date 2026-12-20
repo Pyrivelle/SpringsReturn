@@ -1,9 +1,9 @@
 """Run the official GPT-SoVITS v2Pro dataset preparation and fine-tuning scripts.
 
-Usage (from the repository's SenseVoice folder)::
+Usage from SenseVoice with the external GPT-SoVITS environment activated::
 
-    C:\\CProj\\Airi\\GPT-SoVITS\\.venv\\Scripts\\python.exe tools/train_zhuangfy_v2pro.py prepare
-    C:\\CProj\\Airi\\GPT-SoVITS\\.venv\\Scripts\\python.exe tools/train_zhuangfy_v2pro.py train
+    python tools/train_zhuangfy_v2pro.py prepare
+    python tools/train_zhuangfy_v2pro.py train
 
 All generated data and weights stay outside this Git repository.
 """
@@ -23,9 +23,14 @@ import yaml
 import imageio_ffmpeg
 
 
-ROOT = Path(r"C:\CProj\Airi")
-ENGINE = ROOT / "GPT-SoVITS"
-DATA = ROOT / "zhaungfyvoice" / "prepared"
+# This utility runs under the external engine's interpreter.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+from zhuangfy.paths import Paths
+
+PATHS = Paths.current()
+ENGINE = PATHS.gpt_sovits_root
+DATA = PATHS.voice_training_root / "prepared"
+SETTINGS_FILE = PATHS.config_file("gpt_sovits_settings.json")
 EXPERIMENT = ENGINE / "logs" / "zhuangfangyi_v2pro"
 PRETRAINED = ENGINE / "GPT_SoVITS" / "pretrained_models"
 NAME = "zhuangfangyi_v2pro"
@@ -199,7 +204,8 @@ def activate() -> None:
         "reference_audio": str(wav),
         "reference_text": reference["transcript"],
     }
-    settings_path = ROOT / "ZhuangFY" / "SenseVoice" / "gpt_sovits_settings.json"
+    settings_path = SETTINGS_FILE
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = settings_path.with_suffix(".tmp")
     temporary.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(temporary, settings_path)

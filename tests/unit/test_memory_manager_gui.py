@@ -89,7 +89,30 @@ class MemoryManagerGuiTests(unittest.TestCase):
             win = CuratedMemoryDialog()
             self.assertIn("未启用", win.notice.text())
             self.assertEqual(win.person.count(), 0)
-            self.assertTrue(win.windowTitle().startswith("ZhuangFY"))
+            self.assertTrue(win.windowTitle().startswith("SpringsReturn"))
+            win.close()
+
+    def test_event_link_uses_two_selected_memories(self):
+        with patch.object(MemoryClient, "from_environment", return_value=None):
+            win = CuratedMemoryDialog()
+            win.client = object()
+            win.person.addItem("测试", "person-test")
+            win.current = [
+                {"memory_id": "first", "kind": "episodic", "content": "第一条事件"},
+                {"memory_id": "second", "kind": "episodic", "content": "第二条事件"},
+            ]
+            first = win._new_list_item(win.memories, "第一条", "first")
+            second = win._new_list_item(win.memories, "第二条", "second")
+            win.choose_link_memory(first)
+            win.choose_link_memory(second)
+            self.assertIn("第一条事件", win.link_selection.text())
+            self.assertIn("第二条事件", win.link_selection.text())
+            with patch("zhuangfy.ui.memory_manager.QInputDialog.getItem",
+                       return_value=("related_to", True)), patch.object(win, "_start") as start:
+                win.link_episodes()
+                start.assert_called_once_with("link_episodes", "person-test",
+                                              "first", "second", "related_to")
+            win.client = None
             win.close()
 
     def test_relation_tier_is_shown_and_saved_for_selected_verified_identity(self):

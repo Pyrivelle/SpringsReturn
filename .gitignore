@@ -2,6 +2,12 @@
 Sakura-app/
 Sakura-source/
 
+/runtime/
+/.build/
+/config/local_paths.json
+/config/local_paths.*.json
+/config/local_paths.json.*
+
 # Python and editor artifacts anywhere in the tree.
 **/.venv/
 **/.uv-cache/
@@ -16,9 +22,19 @@ dist/
 # Local model data, recordings, account credentials and personal settings.
 **/models/
 **/samples/*.wav
+**/samples/*.mp3
+**/samples/*.flac
+*.onnx
+*.safetensors
+*.ckpt
+*.pth
 **/.env
 **/.env.*
 **/llm_settings.json
+**/*_settings.*.json
+!**/*_settings.example.json
+**/settings.*.json
+!**/settings.example.json
 **/persona_backup_*.json
 **/settings.json
 **/dashboard_settings.json
@@ -50,5 +66,16 @@ storage_migration_result.json
 **/autonomy_settings.json
 **/proactive_settings.json
 **/private_state/
-**/background*.sqlite3*
-**/relationship_reviews.sqlite3*
+
+# Local databases, journal sidecars, delivery logs and backup copies.
+*.sqlite*
+*.db
+*.db-*
+*.db.*
+*.log
+*.bak
+*.bak.*
+*.json.bak*
+**/decision_log.jsonl*
+**/private-memory-adapter/
+/packages/memory-service/validation-existing.json

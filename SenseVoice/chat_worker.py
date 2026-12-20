@@ -8,7 +8,6 @@ import json
 import asyncio
 import hashlib
 import sqlite3
-from dataclasses import replace
 
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
@@ -17,18 +16,18 @@ from llm import ROOT, LlmSettings
 from model_routes import invoke_stage
 from uuid import uuid4
 from turn_planner import PlannerSettings, TurnPlan, plan_turn
-from zhuangfy.agent_v2.planner import plan_turn_v2, plan_turn_v3, PlanDecision
-from zhuangfy.agent_v2.runtime import AgentCycleEngine
+from zhuangfy.agent_v2.planner import plan_turn_v2, plan_turn_v3
 from zhuangfy.agent_v2.tools import build_builtin_registry
 from zhuangfy.agent_v2.character_skill_tool import (
-    CharacterSkillSession, TOOL_NAME as CHARACTER_SKILL_TOOL, with_character_skill)
-from zhuangfy.agent_v2.discovery import SkillDiscovery
-from zhuangfy.agent_v2.memory_skill import create_turn_registry
+    CharacterSkillSession, TOOL_NAME as CHARACTER_SKILL_TOOL)
+from zhuangfy.application.decision import TurnPolicy
+from zhuangfy.application.delivery import DeliveryProgress, DeliveryReceipt, commit_reply
+from zhuangfy.application.turn import TurnContext, TurnCoordinator, TurnInput, reply_guidance
+from zhuangfy.application.capabilities import bind_turn_tools
 from zhuangfy.agent_v2.skill_access import SkillPrincipal
 from emotion import EmotionState
 from fangyi_skill import guidance as fangyi_guidance
 from zhuangfy.persona.character_core_v2 import character_behavior
-from zhuangfy.persona.knowledge_v1 import retrieve_character_knowledge, knowledge_context
 from activity_log import log_event, set_current_turn
 from zhuangfy.memory.client import MemoryChannel, MemoryClient
 from zhuangfy.memory.routing import legacy_memory_allowed, new_memory_selected
@@ -56,6 +55,7 @@ class ChatWorker(QThread):
         self.source = source
         self.conversation_id = conversation_id or ("desktop:voice" if source == "语音" else "desktop:text")
         self.turn_id = uuid4().hex[:12]
+        self.delivery = DeliveryProgress(self.turn_id, self.conversation_id)
         self.remote_client = None
         self.remote_identity = None
         self.remote_memory_ref = None
@@ -240,67 +240,43 @@ class ChatWorker(QThread):
             skill_tool_available = False
             try:
                 planner_config = PlannerSettings.load(ROOT / "cognition_settings.json")
+            except (OSError, ValueError) as error:
+                self.memory_warning.emit(f"思考配置无效：{type(error).__name__}")
+            turn = TurnCoordinator(
+                TurnInput.capture(self.turn_id, self.message, self.history),
+                TurnContext("chat", relation_tier, relation_hint, visual_context,
+                            relationship_enabled=planner_config.relationship_behavior_r1_enabled,
+                            character_enabled=planner_config.character_core_v2_enabled))
+            try:
                 if planner_config.agent_v2_enabled:
-                    registry = build_builtin_registry()
-                    if (planner_config.agent_v3_enabled and self.remote_client is not None
-                            and self.remote_identity is not None
-                            and self.remote_memory_ref is not None):
-                        registry = create_turn_registry(
-                            registry, memory_client=self.remote_client,
-                            principal=SkillPrincipal("desktop", "local",
-                                self.remote_identity.external_user_id, "private"),
-                            memory_capture_verified=True)
-                    tools_enabled = (planner_config.agent_v3_enabled and
-                                     planner_config.agent_v2_tools_enabled)
-                    if tools_enabled:
-                        registry = with_character_skill(
-                            registry, system_prompt=self.settings.system_prompt,
-                            enabled=planner_config.character_knowledge_v1_enabled,
-                            session=skill_session)
-                    discovery = (SkillDiscovery(registry).select(
-                        self.message, scope="private", allow_mutation=False)
-                        if tools_enabled else None)
-                    names = discovery.names if discovery is not None else ()
-                    skill_tool_available = CHARACTER_SKILL_TOOL in names
-                    def next_plan(receipts):
-                        feedback = "\n".join(item.as_context() for item in receipts)[:1200]
-                        return (plan_turn_v3 if planner_config.agent_v3_enabled else plan_turn_v2)(
-                            self.settings, self.key, self.history, self.message,
-                            allow_voice=False, visual_context=visual_context,
-                            trace_id=self.turn_id, tool_feedback=feedback,
-                            skill_context=skill_session.context(),
-                            available_tools=names,
-                            tool_catalog=registry.prompt_catalog(scope="private", names=names),
-                            character_core_v2=planner_config.character_core_v2_enabled,
-                            character_channel="chat",
-                            relationship_behavior_r1=planner_config.relationship_behavior_r1_enabled,
-                            relationship_tier=relation_tier, relationship_hint=relation_hint,
-                            trusted_context_notes=(self_profile_hint +
-                                "\n桌面端本轮为直接对话；定时请求由宿主另行处理。"))
-                    if tools_enabled and names:
-                        async def run_cycle():
-                            async def async_plan(receipts):
-                                return await asyncio.to_thread(next_plan, receipts)
-                            return await AgentCycleEngine(
-                                max_rounds=planner_config.agent_v2_max_rounds,
-                                max_tools=planner_config.agent_v2_max_tools,
-                                total_timeout=90.0).run(
-                                    async_plan, scope="private", registry=registry,
-                                    allow_tools=True, allow_mutation=False,
-                                    allow_silence=False, already_waited=True)
-                        result = asyncio.run(run_cycle())
-                        plan = result.plan
-                        tool_feedback = result.tool_feedback()
+                    policy = TurnPolicy(
+                        "private", allow_tools=(planner_config.agent_v3_enabled and
+                                                planner_config.agent_v2_tools_enabled),
+                        max_rounds=planner_config.agent_v2_max_rounds,
+                        max_tools=planner_config.agent_v2_max_tools)
+                    principal = (SkillPrincipal("desktop", "local",
+                                                self.remote_identity.external_user_id, "private")
+                                 if self.remote_identity is not None else None)
+                    registry = bind_turn_tools(
+                        build_builtin_registry(), policy, v3=planner_config.agent_v3_enabled,
+                        principal=principal, memory_client=self.remote_client,
+                        capture_verified=self.remote_memory_ref is not None,
+                        character_session=skill_session, system_prompt=self.settings.system_prompt,
+                        character_enabled=planner_config.character_knowledge_v1_enabled)
+                    selected = turn.select_tools(registry, policy, discover=True)
+                    skill_tool_available = selected.available(CHARACTER_SKILL_TOOL, scope="private")
+                    result = asyncio.run(turn.decide(
+                        plan_turn_v3 if planner_config.agent_v3_enabled else plan_turn_v2,
+                        self.settings, self.key, selected, policy,
+                        skill_context=skill_session.context,
+                        trusted_notes=self_profile_hint + "\n桌面端本轮为直接对话；定时请求由宿主另行处理。"))
+                    plan = reply_guidance(result)
+                    tool_feedback = result.tool_feedback()
+                    if result.plan.action != result.action:
+                        log_event(self.source, "思考V3", f"桌面直接消息将 {result.plan.action} 转为 reply")
+                    if result.receipts:
                         log_event(self.source, "工具循环V3",
                                   f"轮数={result.rounds} · 工具={len(result.receipts)} · {result.reason}")
-                    else:
-                        plan = next_plan(())
-                    # A synchronous desktop turn always has a visible response.
-                    # Planner wait is reserved for collecting continued messages.
-                    if isinstance(plan, PlanDecision) and plan.action != "reply":
-                        log_event(self.source, "思考V3", f"桌面直接消息将 {plan.action} 转为 reply")
-                        plan = replace(plan, action="reply", tool_name="",
-                                       tool_arguments=None, wait_seconds=0)
                     log_event(self.source, "思考V2", f"意图：{plan.social_intent[:70]}；语气：{plan.tone}；置信度：{plan.confidence:.2f}")
                 else:
                     plan = plan_turn(self.settings, self.key, self.history, self.message, planner_config)
@@ -309,56 +285,35 @@ class ChatWorker(QThread):
             except Exception as error:
                 self.memory_warning.emit(f"可选思考阶段跳过：{type(error).__name__}")
                 log_event(self.source, "思考", f"阶段跳过：{type(error).__name__}")
-            emotion_prompt = self.emotion_candidate.to_prompt() if self.emotion_candidate else ""
-            if plan.prompt():
-                emotion_prompt += "\n" + plan.prompt()
+            # One bounded expression brief replaces four independently prepended
+            # blocks. The old order put the per-turn Planner guidance and the
+            # CCV2 scene last, where the model client's 2,000-character cap cut
+            # them off; see zhuangfy/persona/turn_brief.py.
+            plan_text = plan.prompt() if plan else ""
             if planner_config.character_core_v2_enabled:
                 # CCV2 replaces the V1 scene overlay but does not change the
                 # locally customized, saved system persona.
-                behavior = character_behavior(self.settings.system_prompt, self.message,
-                                              channel="chat")
-                skill_hint = behavior.guidance
+                scene_hint = character_behavior(
+                    self.settings.system_prompt, self.message, channel="chat",
+                    limit=380).guidance
             else:
-                skill_hint = fangyi_guidance(self.settings.system_prompt, self.message,
+                scene_hint = fangyi_guidance(self.settings.system_prompt, self.message,
                                              enabled=planner_config.fangyi_scene_skill)
-            if skill_hint:
-                emotion_prompt += "\n" + skill_hint
-                log_event(self.source, "角色场景", skill_hint)
-            if planner_config.relationship_behavior_r1_enabled:
-                from zhuangfy.persona.relationship_behavior_r1 import behavior_r1
-                guidance = behavior_r1(self.settings.system_prompt, self.message,
-                                       channel="chat", tier=relation_tier).guidance
-                if guidance:
-                    # Model client caps emotion_context at 2000 chars: put R1 first.
-                    emotion_prompt = relation_hint + "\n" + guidance + "\n" + emotion_prompt
-            from zhuangfy.agent_v2.replyer import REPLYER_OUTPUT_RULE
-            emotion_prompt = REPLYER_OUTPUT_RULE + "\n" + emotion_prompt
+            if scene_hint:
+                log_event(self.source, "角色场景", scene_hint)
+            emotion_prompt = turn.brief(
+                self.settings.system_prompt, plan_text=plan_text, scene=scene_hint,
+                emotion=self.emotion_candidate.to_prompt() if self.emotion_candidate else "")
             skill_context = skill_session.context() if skill_tool_available else ""
             if skill_context:
                 log_event(self.source, "角色Skill",
                           "Planner 已读 " + ", ".join(read.source for read in skill_session.reads)
                           + f" · {len(skill_context)}字")
-            if planner_config.character_knowledge_v1_enabled and not skill_tool_available:
-                try:
-                    found = retrieve_character_knowledge(
-                        self.settings.system_prompt, self.message, enabled=True)
-                    if found:
-                        lore = knowledge_context(found)
-                        if len(context_notes) + len(lore) + 1 > 2600:
-                            lore = knowledge_context(found[:1])
-                        if len(context_notes) + len(lore) + 1 <= 2600:
-                            context_notes += "\n" + lore
-                            log_event(self.source, "角色知识",
-                                      f"本轮匹配 {len(found)} 个整理条目（非官方逐句核验）")
-                except (OSError, ValueError, TypeError) as error:
-                    log_event(self.source, "角色知识跳过", type(error).__name__)
-            reply = invoke_stage(
-                "reply", self.settings, self.key, self.history, self.message,
-                memories=memories, emotion_context=emotion_prompt,
-                context_notes=context_notes, skill_context=skill_context,
-                visual_context=visual_context,
-                tool_context=tool_feedback,
-                trace_id=self.turn_id)
+            reply = turn.generate(
+                invoke_stage, self.settings, self.key, brief=emotion_prompt, notes=context_notes,
+                skill=skill_context, feedback=tool_feedback, desktop=True, memories=memories,
+                include_lore=planner_config.character_knowledge_v1_enabled and not skill_tool_available,
+                on_lore_error=lambda kind: log_event(self.source, "角色知识跳过", kind))
             self.tool_feedback = tool_feedback
             if planner_config.relationship_behavior_r1_enabled:
                 from zhuangfy.persona.relationship_behavior_r1 import tidy_r1_reply
@@ -415,18 +370,15 @@ class RemoteMemoryWriteWorker(QThread):
 
     failed = Signal(str)
 
-    def __init__(self, client, identity, reference: dict, reply_id: str,
+    def __init__(self, client, identity, reference: dict, receipt: DeliveryReceipt,
                  assistant_text: str, parent: QWidget):
         super().__init__(parent)
         self.client, self.identity = client, identity
         self.reference = reference
-        self.reply_id, self.assistant_text = reply_id, assistant_text
+        self.receipt, self.assistant_text = receipt, assistant_text
 
     def run(self) -> None:
         try:
-            self.client.complete_reply(
-                self.identity, conversation_id=self.reference["conversation_id"],
-                entry_id=self.reference["entry_id"],
-                reply_id=self.reply_id, content=self.assistant_text)
+            commit_reply(self.client, self.identity, self.reference, self.receipt, self.assistant_text)
         except Exception as error:
             self.failed.emit(f"新记忆送达记录失败：{type(error).__name__}")

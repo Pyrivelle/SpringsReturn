@@ -1,3 +1,16 @@
+# Source-checkout compatibility; installed distributions depend on spring-memory.
+import importlib.util
+import sys
+from pathlib import Path
+if importlib.util.find_spec("spring_memory") is None:
+    _source = Path(__file__).resolve().parents[3] / "packages/memory-service/src/spring_memory/__init__.py"
+    if not _source.is_file():
+        raise ImportError("Install spring-memory before importing zhuangfy.memory")
+    _spec = importlib.util.spec_from_file_location("spring_memory", _source, submodule_search_locations=[str(_source.parent)])
+    _module = importlib.util.module_from_spec(_spec)
+    sys.modules["spring_memory"] = _module
+    _spec.loader.exec_module(_module)
+
 """ZhuangFY memory package.
 
 The new vector prototype is opt-in and does not replace existing Mem0 or QQ

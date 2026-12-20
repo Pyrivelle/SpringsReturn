@@ -723,7 +723,8 @@ class HttpMemoryTests(unittest.TestCase):
         self.assertEqual(self.admin.relationship_get(qq)["profile"]["tier"], "L1")
         snap = self.client.relationship_snapshot(qq)
         self.assertTrue(snap["enabled"])
-        self.assertIn("可信宿主建议", snap["hint"])
+        self.assertIn("宿主已确认", snap["hint"])
+        self.assertIn("关系快照 v", snap["hint"])
         self.assertFalse(self.client.relationship_snapshot(other)["enabled"])
         with self.assertRaises(MemoryClientError) as err:
             self.client.relationship_correct(qq, expected_version=1, changes={"frozen": True})

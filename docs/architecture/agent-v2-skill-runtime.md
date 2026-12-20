@@ -1,4 +1,4 @@
-# Agent Runtime V2 — Tool Runtime 插件化（下一阶段）
+# SpringsReturn 工具插件与授权
 
 **状态：实验阶段，明确授权后启用。** 本模块是在 GPL-3.0 的 ZhuangFY 上建立的通用技能管理层，不是完整的 Maisaka 插件系统；仍可继续借鉴 MaiBot 的工具接口、生命周期与权限管理。
 
@@ -6,8 +6,8 @@
 
 ```text
 渠道 (QQ / 后续微信、桌面语音)
-   -> UnifiedTurnScheduler
-   -> Planner V2
+   -> TurnCoordinator + TurnPolicy
+   -> Planner V2 / V3
       -> Host-owned AuthorizedToolRegistry
          ├── 内置工具 (calculator.evaluate / clock.utc_now)
          └── SkillManager
@@ -31,11 +31,11 @@
 4. 模型只能看到**已经注册且有权使用**的工具名称、描述和 JSON 参数 Schema。执行时，宿主校验参数，拒绝未知工具；LLM 无法自行注册/加载技能，也无法突破权限。
 5. 单个插件异常不会阻止其他插件或两个内置工具运行。插件同名冲突使该插件整批失败。运行时由 `AgentCycleEngine` 提供多轮次数、时长、重复调用、回执和失败终止保护。
 6. 私聊/群聊是**渠道粗粒度的作用域**，不是跨账号身份授权；记忆检索和智能家居控制等高权限技能，必须在未来插件服务层加入平台、用户、设备级授权、确认/审计与独立进程隔离之后才可以启用。此版本不包含这些控制技能。
-7. 目前采用启动时加载；调整 `skills_settings.json` 后需重启 QQ Bridge。没有在线热重载、插件商店、UI 或多渠道统一部署服务。
+7. 启动时加载。调整 `skills_settings.json` 后需重启 QQ Bridge。v0.5.0 的桌面“插件管理”页可以只读检查清单和授权配置，重新读取配置不会在运行中的桥接进程热加载插件。
 
 ## 项目示例
 
-`SenseVoice/skills/text_stats/` 是代码仓库随附的安全示例：
+`plugins/skills/text_stats/` 是代码仓库随附的安全示例：
 
 - `skill.json` 是静态元数据：ID、显示名称、版本、说明、入口文件 `skill.py` 和 API 版本。
 - `skill.py` 提供 `setup(context)`，返回一组 `ToolBinding`，每个工具包括唯一的 `skill_id.tool_name`、`handler`、作用域、是否写入、说明、参数 Schema。
@@ -67,7 +67,7 @@
 
 ```bash
 PYTHONPATH=src python -m zhuangfy.agent_v2.skills_cli \
-  --root SenseVoice/skills \
+  --root plugins/skills \
   --config SenseVoice/skills_settings.json --json
 ```
 

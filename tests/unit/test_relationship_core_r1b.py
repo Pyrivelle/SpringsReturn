@@ -107,26 +107,27 @@ class RelationshipCoreTests(unittest.TestCase):
                                   bond_style="mutual_affection")
         desktop = ChannelIdentity("desktop", "local", "owner")
         self.identities.link_verified(self.alice.person_id, desktop, PROOF)
-        self.assertIn("互有好感、克制暧昧", owner.prompt_hint())
-        self.assertIn("不要用‘朋友’定义", owner.prompt_hint())
-        self.assertIn("不要反问‘这个答案可以吗’", owner.prompt_hint())
+        self.assertIn("互有好感", owner.prompt_hint())
+        self.assertIn("相处克制", owner.prompt_hint())
+        self.assertIn("如实说是彼此在意、有好感的人", owner.prompt_hint())
+        self.assertIn("不擅自使用恋人称谓", owner.prompt_hint())
         owner = self.core.correct(agent_id=AGENT, identity=self.a,
                                   expected_version=owner.version, bond_stage="near_lovers")
         self.assertIn("只差一次坦白", owner.prompt_hint())
-        self.assertIn("不要称为‘朋友’", owner.prompt_hint())
-        self.assertNotIn("双方选择以互有好感", owner.prompt_hint())
+        self.assertIn("不称作普通朋友", owner.prompt_hint())
+        self.assertNotIn("你们互有好感", owner.prompt_hint())
         owner = self.core.correct(agent_id=AGENT, identity=self.a,
                                   expected_version=owner.version,
                                   bond_style="partners")
-        self.assertIn("明确确认恋人关系", owner.prompt_hint())
-        self.assertIn("珍惜稳定、真诚的陪伴", owner.prompt_hint())
+        self.assertIn("已确认恋人关系", owner.prompt_hint())
+        self.assertIn("不虚构共同经历", owner.prompt_hint())
         self.assertNotIn("只差一次坦白", owner.prompt_hint())
         with self.assertRaises(ValueError):
             self.core.correct(agent_id=AGENT, identity=self.a,
                               expected_version=owner.version, bond_stage="unknown")
         self.assertEqual(self.core.snapshot(agent_id=AGENT, identity=desktop), owner)
         self.assertEqual(self.core.snapshot(agent_id=AGENT, identity=self.b), other)
-        self.assertNotIn("克制暧昧", other.prompt_hint())
+        self.assertNotIn("互有好感", other.prompt_hint())
 
     def test_legacy_relationship_table_is_extended_without_erasing_events(self):
         import sqlite3

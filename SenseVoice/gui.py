@@ -53,7 +53,10 @@ from turn_planner import PlannerSettings
 from interaction import InteractionState, likely_playback_echo, speech_chunks
 from llm import load_key, load_settings
 from gpt_sovits import VOICE_DATA, load_settings as load_speech_settings
+from zhuangfy.speech.synthesis import GPTSoVITS, SpeechProvider
+from typing import Callable
 from model_routes import can_attempt_stage
+from zhuangfy.llm.chatgpt_subscription import desktop_model
 from recognize import ROOT, create_recognizer, decode_segment, read_wav, recognize
 from wake import ConversationGate, DEFAULT_ALIASES, DEFAULT_NAME, TRAILING, parse_aliases
 from zhuangfy.agent_v2.voice_turn import VoiceTurnManager, VoiceTurnConfig, VoiceTurn
@@ -70,7 +73,7 @@ ONE_SHOT_WAIT_START_MS = 1200
 ONE_SHOT_REPLY_READY_MS = 9000
 ONE_SHOT_SPEECH_PREPARE_MS = 10500
 ONE_SHOT_PLAY_MS = 12500
-SAMPLE = ROOT / "samples" / "zh.wav"
+SAMPLE = Paths.current().samples_root / "zh.wav"
 SETTINGS = ROOT / "settings.json"
 LANGUAGES = (
     ("中文", "zh"),
@@ -194,9 +197,10 @@ class MainWindow(QMainWindow):
     custom_playback_finished = Signal(int)
     custom_playback_failed = Signal(int, str)
 
-    def __init__(self) -> None:
+    def __init__(self, *, speech_provider: Callable[[], SpeechProvider] | None = None) -> None:
         super().__init__()
-        self.setWindowTitle(f"{APP_NAME} · SenseVoice")
+        self.speech_provider = speech_provider or (lambda: GPTSoVITS(load_speech_settings()))
+        self.setWindowTitle(f"{APP_NAME} · 语音")
         self.setWindowIcon(app_icon())
         self.resize(780, 800)
         self.setMinimumSize(550, 720)
@@ -1023,7 +1027,7 @@ class MainWindow(QMainWindow):
         settings = load_settings()
         key = load_key(settings.provider)
         try:
-            if not can_attempt_stage("reply", settings, key):
+            if not desktop_model() and not can_attempt_stage("reply", settings, key):
                 self.status_label.setText("回复阶段没有可用的 API 密钥或本地服务，请配置模型路由")
                 return
         except (OSError, ValueError, TypeError) as error:
@@ -1044,12 +1048,35 @@ class MainWindow(QMainWindow):
                             emotion=self.dialogue.emotion, context_notes=self.dialogue.prompt(), source="语音")
         self.chat_worker = worker
         self.chat_workers[turn] = worker
-        worker.replied.connect(lambda reply, turn=turn: self.chat_replied(turn, reply))
-        worker.failed.connect(lambda error, turn=turn: self.chat_failed(turn, error))
-        worker.memory_warning.connect(lambda warning: self.result_edit.appendPlainText(f"系统：{warning}\n"))
-        worker.finished.connect(lambda turn=turn: self.chat_finished(turn))
+        worker.setProperty("voice_turn", turn)
+        worker.replied.connect(self._voice_reply)
+        worker.failed.connect(self._voice_error)
+        worker.memory_warning.connect(self._memory_warning)
+        worker.finished.connect(self._voice_finished)
         self.status_label.setText("已将识别文字发送给模型 · 等待回复")
         worker.start()
+
+    @Slot(str)
+    def _memory_warning(self, warning):
+        self.result_edit.appendPlainText(f"系统：{warning}\n")
+
+    @Slot(str)
+    def _voice_reply(self, reply):
+        worker = self.sender()
+        if worker is not None:
+            self.chat_replied(worker.property("voice_turn"), reply)
+
+    @Slot(str)
+    def _voice_error(self, error):
+        worker = self.sender()
+        if worker is not None:
+            self.chat_failed(worker.property("voice_turn"), error)
+
+    @Slot()
+    def _voice_finished(self):
+        worker = self.sender()
+        if worker is not None:
+            self.chat_finished(worker.property("voice_turn"))
 
     def _schedule_voice_timer(self, message, intent) -> None:
         task = None
@@ -1075,7 +1102,7 @@ class MainWindow(QMainWindow):
             log_event("语音", "定时已创建", f"{task.id} · {intent.delay_seconds} 秒后到期")
             linker = DesktopPersonLinkWorker(task, store, self)
             self.person_link_workers.add(linker)
-            linker.finished.connect(lambda w=linker: self._person_link_finished(w))
+            linker.finished.connect(self._person_link_finished)
             linker.start()
         except Exception as error:
             if task is not None:
@@ -1085,7 +1112,11 @@ class MainWindow(QMainWindow):
                     pass
             self.result_edit.appendPlainText(f"系统：定时任务创建失败：{type(error).__name__}\n")
 
-    def _person_link_finished(self, worker: DesktopPersonLinkWorker) -> None:
+    @Slot()
+    def _person_link_finished(self) -> None:
+        worker = self.sender()
+        if worker is None:
+            return
         self.person_link_workers.discard(worker)
         worker.deleteLater()
 
@@ -1118,6 +1149,12 @@ class MainWindow(QMainWindow):
             self.status_label.setText("你正在说话 · 已忽略刚收到的旧回复")
             return
         worker = self.chat_workers.get(turn)
+        if worker is None:
+            return
+        if not worker.delivery.display(
+                worker.turn_id, "desktop:voice",
+                lambda: self.result_edit.appendPlainText(f"庄方宜：{reply}\n")):
+            return
         memory_enabled = bool(worker and worker.settings.memory_enabled
                               and legacy_memory_allowed("desktop"))
         answered_message = self.pending_message
@@ -1138,7 +1175,6 @@ class MainWindow(QMainWindow):
         self.active_turn = None
         self.chat_worker = None
         self.pending_message = ""
-        self.result_edit.appendPlainText(f"庄方宜：{reply}\n")
         log_event("语音", "回复", reply,
                   turn_id=getattr(worker, "turn_id", ""), channel="语音")
         if (worker is not None and getattr(worker, "turn_id", "")
@@ -1158,17 +1194,16 @@ class MainWindow(QMainWindow):
                 and getattr(worker, "remote_client", None) is not None):
             remote_writer = RemoteMemoryWriteWorker(
                 worker.remote_client, worker.remote_identity, worker.remote_memory_ref,
-                worker.turn_id, reply, self)
+                worker.delivery.accepted, reply, self)
             self.memory_workers.add(remote_writer)
-            remote_writer.failed.connect(
-                lambda warning: self.result_edit.appendPlainText(f"系统：{warning}\n"))
-            remote_writer.finished.connect(lambda w=remote_writer: self.memory_write_finished(w))
+            remote_writer.failed.connect(self._memory_warning)
+            remote_writer.finished.connect(self.memory_write_finished)
             remote_writer.start()
         if memory_enabled and not getattr(worker, "memory_command", False):
             writer = MemoryWriteWorker(answered_message, reply, self)
             self.memory_workers.add(writer)
-            writer.failed.connect(lambda warning: self.result_edit.appendPlainText(f"系统：{warning}\n"))
-            writer.finished.connect(lambda w=writer: self.memory_write_finished(w))
+            writer.failed.connect(self._memory_warning)
+            writer.finished.connect(self.memory_write_finished)
             writer.start()
         if (worker and not getattr(worker, "memory_command", False)
                 and legacy_memory_allowed("desktop")):
@@ -1177,8 +1212,8 @@ class MainWindow(QMainWindow):
                 writer = OwnerMemoryWriteWorker(owner, answered_message, reply,
                                                 worker.settings, worker.key, self)
                 self.owner_memory_workers.add(writer)
-                writer.failed.connect(lambda warning: self.result_edit.appendPlainText(f"系统：{warning}\n"))
-                writer.finished.connect(lambda w=writer: self.owner_memory_write_finished(w))
+                writer.failed.connect(self._memory_warning)
+                writer.finished.connect(self.owner_memory_write_finished)
                 writer.start()
         speech_settings = load_speech_settings()
         self.custom_tts_active = speech_settings.engine == "gpt_sovits"
@@ -1224,18 +1259,26 @@ class MainWindow(QMainWindow):
             self.finish_chat_turn()
 
     def _request_custom_tts(self, chunk: str) -> None:
-        settings = load_speech_settings()
-        request = QNetworkRequest(QUrl(settings.endpoint.rstrip("/") + "/tts"))
-        request.setHeader(QNetworkRequest.KnownHeaders.ContentTypeHeader, "application/json")
-        request.setTransferTimeout(25_000)
-        reply = self.custom_tts_network.post(
-            request, QByteArray(json.dumps(settings.payload(chunk), ensure_ascii=False).encode("utf-8")))
+        provider = self.speech_provider()
+        spec = provider.request(chunk)
+        request = QNetworkRequest(QUrl(spec.url))
+        request.setHeader(QNetworkRequest.KnownHeaders.ContentTypeHeader, spec.content_type)
+        request.setTransferTimeout(spec.timeout_seconds * 1000)
+        reply = self.custom_tts_network.post(request, QByteArray(spec.body))
+        self._tts_provider = provider
         self.custom_tts_request = reply
         self.custom_tts_request_text = chunk
         self.custom_tts_request_started_at = time.monotonic()
         self.custom_tts_wait_timer.start()
         log_event("语音", "合成请求", f"{len(chunk)} 字")
-        reply.finished.connect(lambda r=reply: self.custom_tts_received(r))
+        reply.finished.connect(self._custom_reply_finished)
+
+    @Slot()
+    def _custom_reply_finished(self):
+        # Avoid a signal -> lambda -> reply cycle during deferred Qt deletion.
+        reply = self.sender()
+        if reply is not None:
+            self.custom_tts_received(reply)
 
     def _update_custom_tts_wait_status(self) -> None:
         if (self.custom_tts_request is not None and not self.custom_tts_playing
@@ -1270,7 +1313,14 @@ class MainWindow(QMainWindow):
         reply.deleteLater()
         if not self.tts_pending or self.interaction_state != InteractionState.SPEAKING:
             return
-        if error != QNetworkReply.NetworkError.NoError or status != 200 or len(data) > 20_000_000 or not data.startswith(b"RIFF"):
+        valid = error == QNetworkReply.NetworkError.NoError and status == 200
+        if valid:
+            try:
+                data = self._tts_provider.validate_audio(data, limit=20_000_000)
+            except Exception as exc:
+                valid = False
+                error_text = type(exc).__name__
+        if not valid:
             detail = data[:300].decode("utf-8", errors="replace").strip() if status != 200 else error_text
             log_event("语音", "合成失败", f"{elapsed:.1f} 秒 · HTTP {status or '无响应'} · {detail[:240]}")
             if self.custom_tts_playing:
@@ -1440,11 +1490,19 @@ class MainWindow(QMainWindow):
             self.pending_message = ""
             self.finish_chat_turn()
 
-    def memory_write_finished(self, worker: MemoryWriteWorker) -> None:
+    @Slot()
+    def memory_write_finished(self) -> None:
+        worker = self.sender()
+        if worker is None:
+            return
         self.memory_workers.discard(worker)
         worker.deleteLater()
 
-    def owner_memory_write_finished(self, worker: OwnerMemoryWriteWorker) -> None:
+    @Slot()
+    def owner_memory_write_finished(self) -> None:
+        worker = self.sender()
+        if worker is None:
+            return
         self.owner_memory_workers.discard(worker)
         worker.deleteLater()
 

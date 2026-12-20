@@ -1,3 +1,4 @@
-"""ZhuangFY application package. Legacy adapters remain under SenseVoice during migration."""
+"""SpringsReturn application package, retaining the zhuangfy import name."""
 
-__version__ = "0.1.0"
+APP_NAME = "SpringsReturn"
+__version__ = "0.5.0"

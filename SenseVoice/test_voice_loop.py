@@ -23,6 +23,7 @@ from llm import LlmSettings
 from turn_planner import PlannerSettings
 from interaction import InteractionState, likely_playback_echo, speech_chunks
 from wake import ConversationGate
+from zhuangfy.application.delivery import DeliveryProgress
 from zhuangfy.agent_v2.scheduled_tasks import ScheduledTaskStore, parse_scheduled_intent
 from unittest.mock import MagicMock
 
@@ -61,6 +62,7 @@ class FakeStream:
         pass
 
 
+
 class FakeChatWorker(QObject):
     replied = Signal(str)
     failed = Signal(str)
@@ -71,6 +73,8 @@ class FakeChatWorker(QObject):
     def __init__(self, _settings, _key, _history, message, _parent, **_kwargs):
         super().__init__()
         self.settings = _settings
+        self.turn_id = str(id(self))
+        self.delivery = DeliveryProgress(self.turn_id, "desktop:voice")
         self.message = message
         self.messages.append(message)
 
@@ -89,6 +93,8 @@ class DeferredChatWorker(QObject):
     def __init__(self, _settings, _key, _history, message, _parent, **_kwargs):
         super().__init__()
         self.settings = _settings
+        self.turn_id = str(id(self))
+        self.delivery = DeliveryProgress(self.turn_id, "desktop:voice")
         self.message = message
         self.instances.append(self)
 
@@ -121,7 +127,7 @@ class FakeSpeechReply(QObject):
         super().__init__()
         self.aborted = False
         self.status = 200
-        self.body = b"RIFFmock-audio"
+        self.body = b"RIFFmockWAVEaudio"
 
     def attribute(self, _attribute):
         return self.status
@@ -188,6 +194,11 @@ class VoiceLoopTests(unittest.TestCase):
             self.assertIn("60 秒后提醒你", window.result_edit.toPlainText())
             window.hide_on_close = False
             window.close()
+            # A late linker completion must not retain/destroy the window in
+            # the next unrelated page's event loop.
+            self.app.processEvents()
+            self.app.processEvents()
+            self.assertFalse(window.person_link_workers)
 
     def test_one_shot_voice_skips_model_and_disarms_after_trigger(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(gui, "SETTINGS", Path(directory) / "settings.json"):
@@ -379,7 +390,7 @@ class VoiceLoopTests(unittest.TestCase):
                         window.tts_chunks = ["第一段", "第二段", "第三段"]
                         window.set_interaction_state(InteractionState.SPEAKING)
                         window.speak_next_chunk()
-                        self.assertEqual(network.transfer_timeouts, [25_000])
+                        self.assertEqual(network.transfer_timeouts, [120_000])
                         self.assertEqual(network.requests[0][1].status, 200)
                         network.requests[0][1].finished.emit()
                         self.assertEqual([item[0] for item in network.requests], ["第一段", "第二段"])

@@ -131,7 +131,7 @@ draft 只是待审批草稿，不是已发送消息。"""
 def plan_initiative(settings, api_key: str, *, topic: str,
                     evidence: str, trace_id: str = "") -> InitiativeDecision:
     """Reuse configured planner route; never execute another model-chosen tool."""
-    from model_routes import invoke_stage
+    from zhuangfy.llm.routes import invoke_stage
     payload = json.dumps({"user_approved_topic": topic[:100],
                           "verified_tool_receipt": evidence[:220]},
                          ensure_ascii=False)
@@ -152,7 +152,7 @@ CHECKIN_PROMPT = """你负责决定是否给已同意接收每日问候的用户
 def plan_checkin(settings, api_key: str, *,
                  history: list[dict[str, str]] | None = None,
                  trace_id: str = "") -> InitiativeDecision:
-    from model_routes import invoke_stage
+    from zhuangfy.llm.routes import invoke_stage
     raw = invoke_stage(
         "planner", settings, api_key, history or [], "今天是否值得发一次自然的日常问候？",
         system_prompt=CHECKIN_PROMPT, trace_id=trace_id,

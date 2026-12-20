@@ -4,3 +4,4 @@ sounddevice==0.5.6
 PySide6==6.11.2
 mem0ai==2.2.1
 websockets==17.2
+PyJWT[crypto]>=2.10,<3

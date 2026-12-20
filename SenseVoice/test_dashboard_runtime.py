@@ -12,13 +12,42 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QProcess, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from dashboard import Dashboard, PAGE_CHAT, PAGE_STREAM, PAGE_MONITOR, PAGE_MODEL, PAGE_PLATFORM, PAGE_PLUGINS, _tts_process_environment, _tts_python
+from qq_bridge import QqSettings
 from model_management_page import ModelManagementPage
 
 
 class DashboardRuntimeTests(unittest.TestCase):
+    def test_removing_group_allowlist_prunes_group_participation_settings(self):
+        window = Dashboard()
+        try:
+            original_load = QqSettings.load
+            previous = QqSettings(
+                allowed_private_ids=frozenset({42}),
+                allowed_group_ids=frozenset({9}),
+                passive_group_ids=frozenset({9}),
+                group_ambient_ids=frozenset({9}),
+                focus_groups=(("friends", ("private:42", "group:9")),),
+            )
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "qq_settings.json"
+                window.private_ids.setText("42")
+                window.initial_l0_private_ids.setText("")
+                window.group_ids.setText("")
+                with patch("dashboard.QQ_SETTINGS_FILE", path), \
+                        patch.object(QqSettings, "load", side_effect=lambda candidate=None:
+                                     previous if candidate is None else original_load(candidate)):
+                    self.assertTrue(window.save_qq(), window.qq_feedback.text())
+                saved = original_load(path)
+                self.assertFalse(saved.allowed_group_ids)
+                self.assertFalse(saved.passive_group_ids)
+                self.assertFalse(saved.group_ambient_ids)
+                self.assertEqual(saved.focus_groups, (("friends", ("private:42",)),))
+        finally:
+            window.quit_app()
+
     def test_tts_child_does_not_inherit_desktop_python_environment(self):
         with patch.dict(os.environ, {"PYTHONHOME": "wrong-python", "PYTHONPATH": "wrong-path",
                                      "VIRTUAL_ENV": "wrong-venv"}):
@@ -72,13 +101,35 @@ class DashboardRuntimeTests(unittest.TestCase):
         finally:
             window.quit_app()
 
+    def test_dashboard_delivers_to_reparented_chat_page(self):
+        from zhuangfy.agent_v2.scheduled_tasks import ScheduledIntent
+        from zhuangfy.agent_v2.desktop_identity import channel_user_id
+        from uuid import uuid4
+        window = Dashboard()
+        try:
+            page = window.chat_page
+            self.assertIsNot(page.parent(), window)
+            self.assertIs(page.host, window)
+            task = page.scheduled_store.schedule_for_channel(
+                channel="desktop", channel_account_id="local",
+                external_user_id=channel_user_id(), conversation_ref="desktop:chat:" + page.chat_id,
+                source_message_id=uuid4().hex, source_turn_id=uuid4().hex,
+                intent=ScheduledIntent("reminder", 60, "mock"), received_at=0)
+            window.hide()
+            page._scheduled_reply(task.id, page.chat_id, "displayed")
+            self.assertTrue(page.isVisible())
+            self.assertEqual(page.scheduled_store.get(task.id).status, "delivered")
+            self.assertEqual(page.store.load(page.chat_id)[2][-1]["content"], "displayed")
+        finally:
+            window.quit_app()
+
     def test_model_management_page_is_embedded(self):
         window = Dashboard()
         try:
             window.switch_page(PAGE_MODEL)
             self.assertIsInstance(window.pages.currentWidget(), ModelManagementPage)
-            self.assertEqual(window.pages.currentWidget().tabs.tabText(0), "模型设置")
-            self.assertEqual(window.pages.currentWidget().tabs.tabText(1), "功能分配")
+            self.assertEqual(window.pages.currentWidget().tabs.tabText(0), "任务分配")
+            self.assertEqual(window.pages.currentWidget().tabs.tabText(1), "供应商与账号")
         finally:
             window.quit_app()
 
@@ -109,6 +160,13 @@ class DashboardRuntimeTests(unittest.TestCase):
             self.app.processEvents()
             self.assertEqual(window.pages.currentWidget().horizontalScrollBar().maximum(), 0)
             self.assertEqual(len(window.plugin_states), 5)
+            from zhuangfy import __version__
+            self.assertEqual(window.windowTitle(), f"SpringsReturn v{__version__}")
+            brand = window.findChild(QLabel, "brand")
+            self.assertEqual(brand.text(), "SpringsReturn")
+            self.assertGreaterEqual(brand.width(), brand.fontMetrics().horizontalAdvance(brand.text()))
+            self.assertIn("文字统计", window.skill_summary.text())
+            self.assertIn("联网搜索", window.skill_summary.text())
             self.assertIs(window.plugin_grid.itemAtPosition(0, 2).widget(),
                           window.plugin_cards["sensevoice"])
             self.assertIs(window.plugin_grid.itemAtPosition(1, 0).widget(),
@@ -122,6 +180,26 @@ class DashboardRuntimeTests(unittest.TestCase):
             self.assertEqual(window.pages.currentIndex(), PAGE_PLATFORM)
         finally:
             window.quit_app()
+
+    def test_plugin_readiness_separates_snowluma_account_and_voice_assets(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.dict(os.environ, {"ZHUANGFY_MODELS_DIR": folder}), \
+                patch("dashboard._port_open", side_effect=lambda url: ":5099" in url or ":3001" in url):
+            window = Dashboard()
+            try:
+                window.ws_url.setText("ws://127.0.0.1:3011/")
+                window.refresh_status()
+                self.assertIn("等待 OneBot 3011", window.plugin_states["snowluma"].text())
+                self.assertTrue(window.plugin_indicators["snowluma"].property("online"))
+                self.assertFalse(window.plugin_indicators["qq_bridge"].property("online"))
+                self.assertFalse(window.plugin_indicators["sensevoice"].property("online"))
+                for name in ("model.int8.onnx", "tokens.txt", "silero_vad.onnx"):
+                    (Path(folder) / name).touch()
+                window.refresh_status()
+                self.assertTrue(window.plugin_indicators["sensevoice"].property("online"))
+                self.assertIn("未监听", window.plugin_states["sensevoice"].text())
+            finally:
+                window.quit_app()
 
     def test_managed_child_event_reaches_current_session(self):
         window = Dashboard()

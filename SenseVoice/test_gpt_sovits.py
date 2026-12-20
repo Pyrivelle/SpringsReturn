@@ -24,6 +24,27 @@ class SpeechSettingsTests(unittest.TestCase):
             save_settings(settings, path)
             self.assertEqual(load_settings(path), settings)
 
+    def test_shared_v3_uses_named_voice_in_each_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            configs = root / "GPT_SoVITS" / "configs"
+            configs.mkdir(parents=True)
+            pretrained = configs.parent / "pretrained_models"
+            pretrained.mkdir()
+            (pretrained / "s1v3.ckpt").touch()
+            (root / "zhuang.pth").touch()
+            (configs / "shared_v3_voices.json").write_text(json.dumps({
+                "default": "zhuangfangyi_v3",
+                "weights": {"zhuangfangyi_v3": "zhuang.pth", "si_v3": "si.pth"},
+            }), encoding="utf-8")
+            models = available_models(root, root)
+            self.assertEqual([model.model_id for model in models], ["zhuangfangyi_v3"])
+            sample = root / "reference.wav"
+            sample.touch()
+            settings = SpeechSettings("gpt_sovits", reference_audio=str(sample),
+                                      reference_text="你好", model_id=models[0].model_id)
+            self.assertEqual(settings.payload("欢迎回来。")["voice_id"], "zhuangfangyi_v3")
+
     def test_default_keeps_system_voice_without_reference(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(load_settings(Path(directory) / "missing.json").engine, "system")

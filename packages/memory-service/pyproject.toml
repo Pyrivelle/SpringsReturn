@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spring-memory"
+version = "0.2.1"
+description = "Standalone evidence-backed timeline, curation and hybrid memory service"
+requires-python = ">=3.12"
+license = "GPL-3.0-only"
+
+[project.optional-dependencies]
+ui = ["PySide6>=6.7,<7"]
+vector = ["qdrant-client>=1.19.1,<2", "fastembed>=0.8,<1"]
+
+[project.scripts]
+spring-memory = "spring_memory.http_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

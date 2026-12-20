@@ -6,7 +6,7 @@ from .scheduled_tasks import ScheduledTask, bounded_context
 
 def generate_due_reply(task: ScheduledTask, recent: list[dict[str, str]],
                        settings, key: str) -> str:
-    from model_routes import invoke_stage
+    from zhuangfy.llm.routes import invoke_stage
 
     recent = bounded_context(recent)
     creation = task.creation_context()

@@ -1,6 +1,7 @@
 """Old and new imports refer to the same stateful module instances."""
 
 import importlib
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -10,6 +11,9 @@ sys.path[:0] = [str(ROOT / "SenseVoice"), str(ROOT / "src")]
 
 
 class PackageCompatibilityTests(unittest.TestCase):
+    # Both compatibility aliases must respect an explicit storage override.
+    expected_data = Path(os.environ.get("ZHUANGFY_DATA_DIR") or ROOT / "SenseVoice").resolve()
+
     def test_legacy_activity_stream_is_canonical_stream(self):
         old = importlib.import_module("activity_log")
         new = importlib.import_module("zhuangfy.observability.activity_log")
@@ -31,7 +35,7 @@ class PackageCompatibilityTests(unittest.TestCase):
             with self.subTest(old_name=old_name):
                 self.assertIs(importlib.import_module(old_name), importlib.import_module(new_name))
 
-        self.assertEqual(importlib.import_module("recognize").ROOT, ROOT / "SenseVoice")
+        self.assertEqual(importlib.import_module("recognize").ROOT, self.expected_data)
 
     def test_legacy_services_use_packaged_modules(self):
         for old_name, new_name in (
@@ -43,7 +47,7 @@ class PackageCompatibilityTests(unittest.TestCase):
             with self.subTest(old_name=old_name):
                 self.assertIs(importlib.import_module(old_name), importlib.import_module(new_name))
 
-        self.assertEqual(importlib.import_module("llm").ROOT, ROOT / "SenseVoice")
+        self.assertEqual(importlib.import_module("llm").ROOT, self.expected_data)
 
 
 if __name__ == "__main__":

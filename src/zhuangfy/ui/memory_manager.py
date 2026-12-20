@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, QSize, Signal
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QListWidget, QMessageBox, QPlainTextEdit, QPushButton,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from zhuangfy import APP_NAME
 from zhuangfy.memory.client import MemoryChannel, MemoryClient
 from zhuangfy.observability.activity_log import log_event
 from zhuangfy.relationship.core import SEEDS, TIERS
@@ -82,7 +83,7 @@ class CuratedMemoryDialog(QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("ZhuangFY · 记忆管理与 Curator 审核")
+        self.setWindowTitle(f"{APP_NAME} · 记忆管理与 Curator 审核")
         self.resize(1020, 780)
         self.client = MemoryClient.from_environment(
             enabled_var="ZHUANGFY_MEMORY_ADMIN_UI", admin=True)
@@ -92,6 +93,10 @@ class CuratedMemoryDialog(QDialog):
         self.current = []
         self.jobs = []
         self.relationship_state = None
+        self.link_source = None
+        self.link_target = None
+        self.link_slot = 0
+        self._seen_job_stages = {}
 
         layout = QVBoxLayout(self)
         self.notice = QLabel("新 Memory Service · 管理员模式；与旧 Mem0 分离。")
@@ -179,7 +184,17 @@ class CuratedMemoryDialog(QDialog):
         memories_layout.addWidget(QLabel("当前人物的有效长期记忆（人工编辑有独立审计）"))
         self.memories = QListWidget()
         self.memories.currentItemChanged.connect(self.show_selected_memory)
+        self.memories.itemClicked.connect(self.choose_link_memory)
         memories_layout.addWidget(self.memories, 2)
+        self.link_selection = QLabel("关联事件：先点击第一条，再点击第二条，最后确认")
+        self.link_selection.setWordWrap(True)
+        memories_layout.addWidget(self.link_selection)
+        link_slots = QHBoxLayout()
+        for label, slot in (("重选第一条", 0), ("重选第二条", 1)):
+            button = QPushButton(label)
+            button.clicked.connect(lambda _checked=False, value=slot: self._select_link_slot(value))
+            link_slots.addWidget(button)
+        memories_layout.addLayout(link_slots)
         memories_layout.addWidget(QLabel("记忆内容（可人工更正）"))
         self.editor = QPlainTextEdit()
         self.editor.setMaximumHeight(105)
@@ -226,7 +241,17 @@ class CuratedMemoryDialog(QDialog):
         curator_layout.addWidget(QLabel("该人物的提炼作业（待处理 / 执行中 / 完成 / 失败）"))
         self.job_list = QListWidget()
         self.job_list.setWordWrap(True)
+        self.job_list.setViewMode(QListWidget.ViewMode.IconMode)
+        self.job_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.job_list.setGridSize(QSize(270, 95))
+        self.job_list.setSpacing(8)
+        self.job_list.currentItemChanged.connect(self.show_selected_job)
+        self.job_list.itemClicked.connect(self.load_job_details)
         curator_layout.addWidget(self.job_list, 1)
+        self.job_details = QPlainTextEdit()
+        self.job_details.setReadOnly(True)
+        self.job_details.setMaximumHeight(180)
+        curator_layout.addWidget(self.job_details)
         self.reflection_status = QLabel("未手动触发整理")
         self.reflection_status.setWordWrap(True)
         curator_layout.addWidget(self.reflection_status)
@@ -244,6 +269,10 @@ class CuratedMemoryDialog(QDialog):
             "注意：执行下一项按全局队列领取已批准的任务，不保证是当前选中人物。"
             "未开启 Curator 模型时不会产生模型请求。"))
         self.tabs.addTab(curator_page, "Curator 审核与任务")
+        self.job_poll = QTimer(self)
+        self.job_poll.setInterval(3000)
+        self.job_poll.timeout.connect(self._poll_running_jobs)
+        self.job_poll.start()
 
         if self.client is None:
             self.notice.setText("未启用新记忆管理：设置 ZHUANGFY_MEMORY_ADMIN_UI=1 和管理员令牌后重启界面。")
@@ -330,6 +359,9 @@ class CuratedMemoryDialog(QDialog):
         elif action == "list_memories":
             self.current = result
             self.memories.clear()
+            self.link_source = self.link_target = None
+            self.link_slot = 0
+            self._render_link_selection()
             for item in result:
                 label = f'[{item["kind"]}/{item["event_state"]}] {item["content"][:100]}'
                 row = self._new_list_item(self.memories, label, item["memory_id"])
@@ -338,6 +370,8 @@ class CuratedMemoryDialog(QDialog):
             self.evidence.setPlainText(json.dumps(result, ensure_ascii=False, indent=2))
         elif action == "list_jobs":
             self.jobs = result
+            selected = self.job_list.currentItem()
+            selected_id = selected.data(Qt.ItemDataRole.UserRole) if selected else None
             self.job_list.clear()
             for job in result:
                 created = self._time_text(job.get("created_at"))
@@ -346,16 +380,37 @@ class CuratedMemoryDialog(QDialog):
                 source_end = self._time_text(job.get("source_last_at"))
                 row = self._new_list_item(
                     self.job_list,
-                    f'{job["status"]} · 作业 {job["job_id"][:8]} · '
-                    f'{created} 创建 · {finished} 完成\n'
-                    f'{job.get("platform", "?")}:{job.get("external_conversation_id", "?")} · '
-                    f'来源 {job.get("source_count", 0)} 条（{source_start} 至 {source_end}；'
-                    f'序号 {job.get("after_sequence", 0)}–{job.get("through_sequence", 0)}） · '
-                    f'产出 {job.get("memory_count", 0)} 条 · 尝试 {job["attempts"]} 次',
+                    f'{job["status"]} · {job["job_id"][:8]}\n'
+                    f'来源 {job.get("source_count", 0)} 条 · 产出 {job.get("memory_count", 0)} 条\n'
+                    f'{self._stage_text(job)} · 尝试 {job["attempts"]} 次',
                     job["job_id"])
+                if job["job_id"] == selected_id:
+                    self.job_list.setCurrentItem(row)
                 row.setToolTip(f'作业 ID：{job["job_id"]}\n'
                                f'会话 ID：{job.get("conversation_id", "?")}\n'
                                f'最近错误：{job.get("last_error_type") or "无"}')
+                marker = (job.get("status"), job.get("stage"), job.get("last_error_type"))
+                if self._seen_job_stages.get(job["job_id"]) != marker:
+                    self._seen_job_stages[job["job_id"]] = marker
+                    if job["status"] in {"running", "failed", "done"}:
+                        log_event("记忆整理", job["status"],
+                                  f'作业 {job["job_id"][:8]} · {self._stage_text(job)}'
+                                  + (f' · {job["last_error_type"]}' if job.get("last_error_type") else ""))
+            self.show_selected_job(self.job_list.currentItem())
+            if self.job_list.currentItem() is not None:
+                self.load_job_details(self.job_list.currentItem())
+        elif action == "job_details":
+            job_id = self.task.args[1]
+            item = self.job_list.currentItem()
+            if item and item.data(Qt.ItemDataRole.UserRole) == job_id:
+                lines = [self.job_details.toPlainText(), "", "来源记录："]
+                lines.extend(f'#{entry["sequence"]} {entry["speaker_role"]} · '
+                             f'{self._time_text(entry["recorded_at"])}\n{entry["content"]}'
+                             for entry in result.get("sources", []))
+                lines.append("产出记忆：")
+                lines.extend(f'[{memory["kind"]}/{memory["status"]}] {memory["content"]}'
+                             for memory in result.get("memories", []))
+                self.job_details.setPlainText("\n\n".join(lines))
         elif action in {"correct_memory", "forget_memory", "forget_person",
                         "admin_create_person", "admin_rename_person", "admin_link", "admin_consent",
                         "link_episodes", "sync_index", "retry_job", "reflect_one"}:
@@ -379,6 +434,73 @@ class CuratedMemoryDialog(QDialog):
     def _memory_id(self) -> str | None:
         item = self.memories.currentItem()
         return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def choose_link_memory(self, item):
+        memory_id = item.data(Qt.ItemDataRole.UserRole)
+        memory = next((m for m in self.current if m["memory_id"] == memory_id), None)
+        if not memory or memory.get("kind") != "episodic":
+            return
+        if self.link_slot == 0:
+            self.link_source = memory_id
+            self.link_slot = 1
+            if self.link_target == memory_id:
+                self.link_target = None
+        elif memory_id != self.link_source:
+            self.link_target = memory_id
+        self._render_link_selection()
+
+    def _select_link_slot(self, slot: int):
+        self.link_slot = slot
+        self.link_selection.setText(
+            ("请点击列表中的事件，替换第一条。" if slot == 0 else
+             "请点击列表中的事件，替换第二条。"))
+
+    def _render_link_selection(self):
+        def label(memory_id):
+            memory = next((m for m in self.current if m["memory_id"] == memory_id), None)
+            return memory["content"][:55] if memory else "待选择"
+        self.link_selection.setText(
+            f"第一条：{label(self.link_source)}\n第二条：{label(self.link_target)}\n"
+            "可再次点击其他事件替换选择；选满后点击‘关联两条事件’确认。")
+
+    @staticmethod
+    def _stage_text(job):
+        names = {"reading": "读取来源", "model": "等待模型回复", "validating": "验证模型结果",
+                 "repairing": "请求模型修正", "saving": "保存记忆", "indexing": "同步向量索引",
+                 "index_failed": "向量索引失败", "done": "已完成"}
+        return names.get(job.get("stage"), "等待领取" if job.get("status") == "pending" else "阶段未记录")
+
+    def show_selected_job(self, item, *_):
+        if item is None:
+            self.job_details.clear()
+            return
+        job_id = item.data(Qt.ItemDataRole.UserRole)
+        job = next((j for j in self.jobs if j["job_id"] == job_id), None)
+        if job is None:
+            return
+        produced = [m for m in self.current if m.get("source_job_id") == job_id]
+        lines = [f'作业 {job_id} · {job["status"]} · {self._stage_text(job)}',
+                 f'创建：{self._time_text(job.get("created_at"))}；完成：{self._time_text(job.get("finished_at"))}',
+                 f'阶段更新：{self._time_text(job.get("stage_at"))}；尝试：{job["attempts"]} 次',
+                 f'来源：{job.get("source_count", 0)} 条，{self._time_text(job.get("source_first_at"))} 至 {self._time_text(job.get("source_last_at"))}',
+                 f'会话：{job.get("platform", "?")} / {job.get("external_conversation_id", "?")}',
+                 f'错误类型：{job.get("last_error_type") or "无"}',
+                 f'索引失败：{job.get("index_failures") if job.get("index_failures") is not None else "—"}',
+                 f'产出记忆：{job.get("memory_count", 0)} 条']
+        lines.extend(f'• {m["content"]}' for m in produced)
+        if job.get("memory_count") and not produced:
+            lines.append("产出可能已被更正、取代或删除；可在长期记忆页查看有效记录。")
+        self.job_details.setPlainText("\n".join(lines))
+
+    def load_job_details(self, item):
+        if self._person_id() and item:
+            self._start("job_details", self._person_id(),
+                        item.data(Qt.ItemDataRole.UserRole))
+
+    def _poll_running_jobs(self):
+        if (self.client is not None and self._person_id() and self.task is None
+                and self.tabs.currentIndex() == 2):
+            self.refresh_jobs()
 
     def _person_changed(self, *_):
         self._update_person_status()
@@ -658,16 +780,14 @@ class CuratedMemoryDialog(QDialog):
             self._start("forget_person", person)
 
     def link_episodes(self):
-        if not self._person_id() or not self._memory_id():
-            return
-        target, ok = QInputDialog.getText(self, "事件关联", "目标 episodic memory_id：")
-        if not ok or not target.strip():
+        if not self._person_id() or not self.link_source or not self.link_target:
+            self.notice.setText("请先依次点击两条 episodic 事件，再确认关联。")
             return
         relation, ok = QInputDialog.getItem(self, "关系类型", "关系：",
                                              ["related_to", "follow_up", "resolved_by"], 0, False)
         if ok:
-            self._start("link_episodes", self._person_id(), self._memory_id(),
-                        target.strip(), relation)
+            self._start("link_episodes", self._person_id(), self.link_source,
+                        self.link_target, relation)
 
     def sync_index(self):
         self._start("sync_index")

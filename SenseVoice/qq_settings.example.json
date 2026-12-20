@@ -3,8 +3,8 @@
   "allowed_private_ids": [],
   "allow_all_private": false,
   "allowed_group_ids": [],
-  "voice_private_ids": [],
-  "voice_group_ids": [],
+  "private_voice_enabled": true,
+  "group_voice_enabled": true,
   "initial_l0_private_ids": [],
   "private_cooldown_seconds": 5,
   "group_cooldown_seconds": 12,
@@ -18,5 +18,14 @@
   "focus_mode": "off",
   "focus_groups": [],
   "focus_checkpoint_enabled": false,
-  "focus_checkpoint_account": ""
+  "focus_checkpoint_account": "",
+  "group_trigger_keywords": [
+    "庄方宜",
+    "小庄",
+    "方宜",
+    "庄天师",
+    "天师"
+  ],
+  "group_ambient_ids": [],
+  "group_inertia_seconds": 180
 }

@@ -83,7 +83,7 @@ class R1BehaviorTests(unittest.TestCase):
         def invoke(*a, **k):
             prompts.append(k["system_prompt"])
             return '{"action":"reply","confidence":0.9,"reply_style":"normal"}'
-        with patch.dict(sys.modules, {"model_routes": SimpleNamespace(invoke_stage=invoke)}):
+        with patch.dict(sys.modules, {"zhuangfy.llm.routes": SimpleNamespace(invoke_stage=invoke)}):
             settings = SimpleNamespace(system_prompt=PERSONA)
             plan_turn_v2(settings, "test", [], "Qt 代码怎么优化？",
                          character_core_v2=True, relationship_behavior_r1=True)
@@ -109,7 +109,7 @@ class R1BehaviorTests(unittest.TestCase):
     def test_planner_style_clamps_unrequested_lectures_not_explicit_tutorials(self):
         def invoke(*args, **kwargs):
             return '{"action":"reply","confidence":0.93,"reply_style":"long"}'
-        with patch.dict(sys.modules, {"model_routes": SimpleNamespace(invoke_stage=invoke)}):
+        with patch.dict(sys.modules, {"zhuangfy.llm.routes": SimpleNamespace(invoke_stage=invoke)}):
             settings = SimpleNamespace(system_prompt=PERSONA)
             quick = plan_turn_v2(settings, "key", [], "Qt OSG 黑屏怎么排查？",
                                  relationship_behavior_r1=True)

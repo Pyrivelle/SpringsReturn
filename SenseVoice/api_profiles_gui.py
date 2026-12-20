@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QFormLayout, QHBoxLayout,
 
 from zhuangfy.llm.api_profiles import ApiProfile, ApiProfiles, MAX_PROFILES, load_profiles, save_profiles
 from model_routes import STAGES, STAGE_NAMES, load_route_key, load_routes, save_route_key, save_routes
+from branding import APP_NAME
 from model_routes_gui import CandidateEditor
 from turn_planner import PlannerSettings
 from toggle_switch import ToggleSwitch
@@ -20,7 +21,7 @@ from zhuangfy.paths import Paths
 class ApiProfilesDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("ZhuangFY · API 编号与阶段分配")
+        self.setWindowTitle(f"{APP_NAME} · API 编号与阶段分配")
         self.resize(810, 780)
         layout = QVBoxLayout(self)
         note = QLabel("先填写 API 一号、二号等供应商与模型，再将编号分配给思考、回复、识图和记忆整理。"

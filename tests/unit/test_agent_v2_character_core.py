@@ -74,7 +74,7 @@ class CharacterCoreV2Tests(unittest.TestCase):
         def invoke(*args, **kwargs):
             captured.append(kwargs["system_prompt"])
             return '{"action":"reply","confidence":0.92}'
-        with patch.dict(sys.modules, {"model_routes": SimpleNamespace(invoke_stage=invoke)}):
+        with patch.dict(sys.modules, {"zhuangfy.llm.routes": SimpleNamespace(invoke_stage=invoke)}):
             settings = SimpleNamespace(system_prompt=PERSONA)
             plan_turn_v2(settings, "key", [], "这件事我一个人扛",
                          character_core_v2=True, character_channel="qq_private")
@@ -91,7 +91,7 @@ class ProactivePersonaTests(unittest.TestCase):
             call["notes"] = kwargs["context_notes"]
             call["emotion"] = kwargs["emotion_context"]
             return "之前我们谈的那个项目，有新进展了吗？"
-        with patch.dict(sys.modules, {"model_routes": SimpleNamespace(invoke_stage=fake)}):
+        with patch.dict(sys.modules, {"zhuangfy.llm.routes": SimpleNamespace(invoke_stage=fake)}):
             result = render_proactive_reply(
                 SimpleNamespace(system_prompt=PERSONA), "fake",
                 approved_draft="问一下用户项目如何", topic="共同开发",
@@ -110,7 +110,7 @@ class ProactivePersonaTests(unittest.TestCase):
                                    approved_draft="")
 
     def test_invalid_replyer_output_will_not_send(self):
-        with patch.dict(sys.modules, {"model_routes": SimpleNamespace(
+        with patch.dict(sys.modules, {"zhuangfy.llm.routes": SimpleNamespace(
             invoke_stage=lambda *args, **kwargs: "（轻声地说）怎么了？"
         )}):
             with self.assertRaises(ValueError):

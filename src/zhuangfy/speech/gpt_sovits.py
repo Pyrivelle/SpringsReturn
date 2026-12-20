@@ -1,4 +1,4 @@
-"""Local GPT-SoVITS v2Pro speech settings and request validation."""
+"""Local GPT-SoVITS speech settings and request validation."""
 
 from __future__ import annotations
 
@@ -17,6 +17,9 @@ SETTINGS_FILE = Paths.current().config_file("gpt_sovits_settings.json")
 ENGINE_ROOT = Paths.current().gpt_sovits_root
 API_PORT = 9880
 MODEL_CONFIG = ENGINE_ROOT / "GPT_SoVITS" / "configs" / "shimano_v2pro.yaml"
+SHARED_MODEL_CONFIG = MODEL_CONFIG.with_name("shared_v3.yaml")
+VOICE_MODELS_CONFIG = MODEL_CONFIG.with_name("shared_v3_voices.json")
+SHARED_VOICE_ID = "zhuangfangyi_v3"
 VOICE_DATA = Paths.current().voice_training_root / "prepared"
 
 
@@ -36,10 +39,31 @@ def _training_epoch(path: Path, kind: str) -> tuple[str, int] | None:
     return (match.group(1), int(match.group(2))) if match else None
 
 
+def _character_reference(voice_data: Path) -> tuple[str, str]:
+    filename = "chr_0030_zhuangfy_chrbark_weap_01.wav"
+    path = voice_data / "wav" / filename
+    manifest = voice_data / "manifest.csv"
+    if path.is_file() and manifest.is_file():
+        with manifest.open(encoding="utf-8-sig", newline="") as stream:
+            row = next((row for row in csv.DictReader(stream)
+                        if row["filename"] == filename.replace(".wav", ".mp3")), None)
+        if row:
+            return str(path), row["transcript"]
+    return "", ""
+
+
 def available_models(engine_root: Path = ENGINE_ROOT, voice_data: Path = VOICE_DATA) -> list[VoiceModel]:
     models = []
     pretrained = engine_root / "GPT_SoVITS" / "pretrained_models"
     base_gpt = pretrained / "s1v3.ckpt"
+    shared_voices = pretrained.parent / "configs" / VOICE_MODELS_CONFIG.name
+    if shared_voices.is_file():
+        weights = json.loads(shared_voices.read_text(encoding="utf-8"))["weights"]
+        sovits = engine_root / weights[SHARED_VOICE_ID]
+        if base_gpt.is_file() and sovits.is_file():
+            return [VoiceModel(SHARED_VOICE_ID, "庄方宜 · v3 LoRA", base_gpt, sovits,
+                               *_character_reference(voice_data))]
+        return []
     base_sovits = pretrained / "v2Pro" / "s2Gv2Pro.pth"
     if base_gpt.is_file() and base_sovits.is_file():
         models.append(VoiceModel("v2pro_base", "官方 v2Pro 基础模型", base_gpt, base_sovits))
@@ -58,17 +82,7 @@ def available_models(engine_root: Path = ENGINE_ROOT, voice_data: Path = VOICE_D
     for name, pair in sorted(pairs.items()):
         if "gpt" not in pair or "sovits" not in pair:
             continue
-        audio, transcript = "", ""
-        if name == "zhuangfangyi_v2pro":
-            filename = "chr_0030_zhuangfy_chrbark_weap_01.wav"
-            path = voice_data / "wav" / filename
-            manifest = voice_data / "manifest.csv"
-            if path.is_file() and manifest.is_file():
-                with manifest.open(encoding="utf-8-sig", newline="") as stream:
-                    row = next((row for row in csv.DictReader(stream)
-                                if row["filename"] == filename.replace(".wav", ".mp3")), None)
-                if row:
-                    audio, transcript = str(path), row["transcript"]
+        audio, transcript = _character_reference(voice_data) if name == "zhuangfangyi_v2pro" else ("", "")
         gpt_epoch, gpt_path = pair["gpt"]
         sovits_epoch, sovits_path = pair["sovits"]
         label = (f"庄方宜 · 已训练（GPT {gpt_epoch} / SoVITS {sovits_epoch} 轮）"
@@ -132,7 +146,7 @@ class SpeechSettings:
         self.validated()
         if self.engine != "gpt_sovits" or not text.strip():
             raise ValueError("无法生成空白语音请求")
-        return {
+        payload = {
             "text": text.strip(),
             "text_lang": "zh",
             "ref_audio_path": self.reference_audio,
@@ -143,10 +157,14 @@ class SpeechSettings:
             "media_type": "wav",
             "streaming_mode": False,
         }
+        if self.model_id == SHARED_VOICE_ID:
+            payload["voice_id"] = self.model_id
+        return payload
 
 
 def load_settings(path: Path = SETTINGS_FILE) -> SpeechSettings:
     try:
+        path = Paths.current().settings_source(path)
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return SpeechSettings()

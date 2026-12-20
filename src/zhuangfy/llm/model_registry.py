@@ -8,9 +8,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from . import chatgpt_subscription as subscription
 from .providers import ENV_FILE, ROOT, LlmSettings, load_settings
 from zhuangfy.paths import Paths
 from .routes import (IDENTIFIER, MAX_ROUTES, STAGES, ModelCandidate,
@@ -46,6 +47,7 @@ class RegisteredModel:
     model_id: str           # Actual ID sent to the API.
     enabled: bool = True
     thinking: str = "auto"  # auto preserves the provider's current behavior.
+    reasoning_effort: str = ""
 
     def validated(self) -> "RegisteredModel":
         if not IDENTIFIER.fullmatch(self.id):
@@ -61,7 +63,7 @@ class RegisteredModel:
         if self.thinking not in {"auto", "enabled", "disabled"}:
             raise ValueError("模型思考模式无效")
         return RegisteredModel(self.id, self.name.strip(), self.provider_id,
-                               self.model_id.strip(), self.enabled, self.thinking)
+                               self.model_id.strip(), self.enabled, self.thinking, self.reasoning_effort)
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,7 @@ class ModelRegistry:
     reply: tuple[str, ...]
     vision: tuple[str, ...] = ()
     memory: str = ""
+    stage_efforts: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def validated(self) -> "ModelRegistry":
         if len(self.providers) > MAX_PROVIDERS or len(self.models) > MAX_MODELS:
@@ -85,6 +88,9 @@ class ModelRegistry:
                 raise ValueError(f"模型 {model.id} 引用了不存在的供应商")
             provider = providers[model.provider_id]
             LlmSettings(provider.kind, provider.base_url, model.model_id).validated()
+            if model.reasoning_effort and (provider.kind != subscription.PROVIDER or
+                    model.reasoning_effort not in subscription.reasoning_levels(model.model_id)):
+                raise ValueError(f"{model.id} 的推理等级无效")
             if model.thinking != "auto" and provider.kind not in {"deepseek", "siliconflow"}:
                 raise ValueError(f"{model.id} 的供应商尚不支持手动思考开关")
         for stage in STAGES:
@@ -93,10 +99,26 @@ class ModelRegistry:
                 raise ValueError(f"{stage} 最多分配 {MAX_ROUTES} 个不同模型")
             if any(name not in models or not models[name].enabled for name in ids):
                 raise ValueError(f"{stage} 引用了不存在或未启用的模型")
+            if stage == "vision" and any(providers[models[name].provider_id].kind == subscription.PROVIDER for name in ids):
+                raise ValueError("ChatGPT 订阅模型只可分配给 Reply 或 Planner")
+        if not isinstance(self.stage_efforts, dict):
+            raise ValueError("任务推理等级格式无效")
+        for stage, efforts in self.stage_efforts.items():
+            if stage not in {"reply", "planner"} or not isinstance(efforts, dict):
+                raise ValueError("任务推理等级仅适用于回复和 Planner")
+            for name, effort in efforts.items():
+                model = models.get(name)
+                if (name not in getattr(self, stage) or model is None or
+                        providers[model.provider_id].kind != subscription.PROVIDER or
+                        not isinstance(effort, str) or
+                        (effort and effort not in subscription.reasoning_levels(model.model_id))):
+                    raise ValueError(f"{stage} 的模型 {name} 推理等级无效")
         if not self.planner or not self.reply:
             raise ValueError("Planner 和回复至少各需要一个启用模型")
         if self.memory and (self.memory not in models or not models[self.memory].enabled):
             raise ValueError("记忆整理引用了不存在或未启用的模型")
+        if self.memory and providers[models[self.memory].provider_id].kind == subscription.PROVIDER:
+            raise ValueError("ChatGPT 订阅模型只可分配给 Reply 或 Planner")
         return self
 
     def materialize(self, previous: ModelRoutes) -> ModelRoutes:
@@ -110,9 +132,15 @@ class ModelRegistry:
             for name in getattr(self, stage):
                 model = models[name]
                 provider = providers[model.provider_id]
+                effort = self.stage_efforts.get(stage, {}).get(name, model.reasoning_effort)
+                matching = next((item for item in old.candidates if
+                                 (item.id, item.provider, item.base_url, item.model) ==
+                                 (model.id, provider.kind, provider.base_url, model.model_id)), None)
                 candidates.append(ModelCandidate(model.id, provider.kind,
                                                  provider.base_url, model.model_id,
-                                                 thinking=model.thinking))
+                                                 thinking=model.thinking,
+                                                 planner_format=matching.planner_format if matching else "auto",
+                                                 reasoning_effort=effort))
             policies[stage] = StagePolicy(
                 tuple(candidates), old.retries, old.retry_delay,
                 old.timeout, old.total_timeout)
@@ -126,9 +154,10 @@ def _initial_registry() -> ModelRegistry:
     models: list[RegisteredModel] = []
     by_endpoint: dict[tuple[str, str], str] = {}
     assignments: dict[str, tuple[str, ...]] = {}
+    stage_efforts: dict[str, dict[str, str]] = {}
 
     def add_model(identifier: str, kind: str, url: str, model_id: str,
-                  enabled: bool = True, thinking: str = "auto") -> str:
+                  enabled: bool = True, thinking: str = "auto", reasoning_effort: str = "") -> str:
         endpoint = (kind, url)
         provider_id = by_endpoint.get(endpoint)
         if provider_id is None:
@@ -145,7 +174,7 @@ def _initial_registry() -> ModelRegistry:
             return identifier
         models.append(RegisteredModel(identifier, model_id.rsplit("/", 1)[-1],
                                       provider_id, model_id,
-                                      enabled, thinking))
+                                      enabled, thinking, reasoning_effort))
         return identifier
 
     for stage in STAGES:
@@ -153,9 +182,13 @@ def _initial_registry() -> ModelRegistry:
         for candidate in routes.for_stage(stage).candidates:
             identifier = add_model(candidate.id, candidate.provider,
                                    candidate.base_url, candidate.model,
-                                   candidate.enabled, candidate.thinking)
+                                   candidate.enabled, candidate.thinking, candidate.reasoning_effort)
             if candidate.enabled:
                 names.append(identifier)
+                if candidate.provider == subscription.PROVIDER:
+                    registered = next(model for model in models if model.id == identifier)
+                    if candidate.reasoning_effort != registered.reasoning_effort:
+                        stage_efforts.setdefault(stage, {})[identifier] = candidate.reasoning_effort
         assignments[stage] = tuple(names)
     if not assignments["planner"] or not assignments["reply"]:
         fallback = load_settings()
@@ -179,11 +212,11 @@ def _initial_registry() -> ModelRegistry:
     except (OSError, ValueError, TypeError, KeyError):
         pass
     return ModelRegistry(tuple(providers), tuple(models), assignments["planner"],
-                         assignments["reply"], assignments["vision"], memory).validated()
+                         assignments["reply"], assignments["vision"], memory, stage_efforts).validated()
 
 
 def load_registry(path: Path | None = None) -> ModelRegistry:
-    path = path or REGISTRY_FILE
+    path = Paths.current().settings_source(path or REGISTRY_FILE)
     if not path.is_file():
         return _initial_registry()
     raw = json.loads(path.read_text(encoding="utf-8"))
@@ -194,6 +227,7 @@ def load_registry(path: Path | None = None) -> ModelRegistry:
         tuple(RegisteredModel(**m) for m in raw["models"]),
         tuple(raw.get("planner", ())), tuple(raw.get("reply", ())),
         tuple(raw.get("vision", ())), str(raw.get("memory", "")),
+        raw.get("stage_efforts", {}),
     ).validated()
 
 
@@ -204,6 +238,8 @@ def save_registry(value: ModelRegistry, path: Path | None = None) -> None:
            "models": [asdict(m) for m in value.models],
            **{stage: list(getattr(value, stage)) for stage in STAGES},
            "memory": value.memory}
+    if value.stage_efforts:
+        raw["stage_efforts"] = value.stage_efforts
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
     try:
@@ -228,7 +264,8 @@ def load_provider_key(identifier: str, kind: str, base_url: str) -> str:
     name = provider_key_name(identifier)
     values = {}
     try:
-        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        source = Paths.current().secret_source(ENV_FILE, name)
+        for line in source.read_text(encoding="utf-8-sig").splitlines():
             key, separator, value = line.partition("=")
             if separator:
                 values[key.strip()] = value.strip().strip('"').strip("'")

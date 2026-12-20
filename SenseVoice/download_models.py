@@ -15,7 +15,6 @@ ensure_src_path()
 from zhuangfy.paths import Paths
 
 
-ROOT = Path(__file__).resolve().parent
 MODEL_REVISION = "2365baeacb507f821a0c8120fcee3d484dba7a07"
 MODEL_BASE = (
     "https://huggingface.co/csukuangfj/"
@@ -52,12 +51,12 @@ def sha256(path: Path) -> str:
 
 def fetch(path: Path, url: str, expected: str | None) -> None:
     if path.exists() and (expected is None or sha256(path) == expected):
-        print(f"已存在：{path.relative_to(ROOT)}")
+        print(f"已存在：{path.name}")
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".download")
     try:
-        print(f"下载：{path.relative_to(ROOT)}")
+        print(f"下载：{path.name}")
         with urllib.request.urlopen(url, timeout=60) as response, temporary.open("wb") as output:
             while block := response.read(1024 * 1024):
                 output.write(block)
@@ -69,7 +68,7 @@ def fetch(path: Path, url: str, expected: str | None) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="下载 ZhuangFY 使用的本地语音模型")
+    parser = argparse.ArgumentParser(description="下载 SpringsReturn 使用的本地语音模型")
     parser.add_argument("--sample", action="store_true", help="同时下载 GUI 的中文示例音频")
     args = parser.parse_args()
     for name, (url, digest) in FILES.items():

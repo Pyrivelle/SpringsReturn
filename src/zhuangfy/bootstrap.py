@@ -8,6 +8,8 @@ from .paths import Paths
 
 
 def enable_legacy_imports(paths: Paths | None = None) -> None:
+    if paths is None and Paths.source_root() is None:
+        raise RuntimeError("Desktop mode requires a SpringsReturn source checkout")
     legacy_root = (paths or Paths.current()).legacy_root
     if not legacy_root.is_dir():
         raise RuntimeError(f"Legacy application directory is missing: {legacy_root}")

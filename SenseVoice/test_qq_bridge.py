@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -241,7 +242,7 @@ class QqParsingTests(unittest.TestCase):
                 encoding="utf-8")
             flags = PlannerSettings(agent_v2_enabled=True, agent_v2_tools_enabled=True)
             with patch.object(qq_bridge, "ROOT", root), \
-                 patch.object(qq_bridge, "CODE_ROOT", root), \
+                 patch.object(qq_bridge, "SKILLS_ROOT", root / "skills"), \
                  patch.object(qq_bridge.PlannerSettings, "load", return_value=flags):
                 bridge = QqBridge(QqSettings(allowed_private_ids=frozenset({42})))
                 self.assertIn("demo_skill.read",
@@ -358,12 +359,16 @@ class QqParsingTests(unittest.TestCase):
             path.write_text(json.dumps({"quiet_seconds": "NaN"}), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "quiet_seconds"):
                 QqSettings.load(path)
-            path.write_text(json.dumps({"allowed_private_ids": [42], "voice_private_ids": [43]}), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "私聊白名单"):
+            path.write_text(json.dumps({"private_voice_enabled": "yes"}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "语音回复开关"):
                 QqSettings.load(path)
-            path.write_text(json.dumps({"allowed_group_ids": [9], "voice_group_ids": [10]}), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "群聊白名单"):
+            path.write_text(json.dumps({"group_voice_enabled": 1}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "语音回复开关"):
                 QqSettings.load(path)
+            path.write_text(json.dumps({"voice_private_ids": [42],
+                                        "voice_group_ids": [9]}), encoding="utf-8")
+            self.assertTrue(QqSettings.load(path).private_voice_enabled)
+            self.assertTrue(QqSettings.load(path).group_voice_enabled)
             path.write_text(json.dumps({"private_max_reply_parts": 4}), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "private_max_reply_parts"):
                 QqSettings.load(path)
@@ -442,6 +447,100 @@ class QqParsingTests(unittest.TestCase):
                     pass
 
 
+class QqGroupAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    """A name match earns a look, not a reply; ambient needs an explicit opt-in."""
+
+    def bridge(self, **overrides):
+        values = dict(allowed_group_ids=frozenset({9}),
+                      passive_group_ids=frozenset({9}),
+                      group_trigger_keywords=("庄方宜", "小庄"),
+                      group_ambient_ids=frozenset({9}),
+                      group_inertia_seconds=180,
+                      quiet_seconds=0, group_cooldown_seconds=0)
+        values.update(overrides)
+        with patch.object(qq_bridge.PlannerSettings, "load",
+                          return_value=PlannerSettings(agent_v2_enabled=True)):
+            bridge = QqBridge(QqSettings(**values))
+        bridge.bot_id = 88
+        return bridge
+
+    @staticmethod
+    def event(mid, text, reply=None):
+        segments = []
+        if reply:
+            segments.append({"type": "reply", "data": {"id": reply}})
+        segments.append({"type": "text", "data": {"text": text}})
+        return {"post_type": "message", "message_type": "group", "group_id": 9,
+                "user_id": 42, "message_id": mid, "message": segments}
+
+    async def test_keyword_mention_reaches_planner_without_forcing_a_reply(self):
+        bridge = self.bridge()
+        queued = []
+        async def fake_process(state):
+            queued.append(state.group_queue[-1])
+        bridge.process = fake_process
+        self.assertTrue(bridge.accept(self.event("m1", "庄方宜最近在忙什么？")))
+        await asyncio.sleep(0)
+        self.assertEqual(len(queued), 1)
+        # Still undirected: the Planner decides whether she was being called.
+        self.assertFalse(queued[0].directed)
+
+    async def test_plain_statement_is_observed_only(self):
+        bridge = self.bridge()
+        bridge.process = AsyncMock()
+        self.assertTrue(bridge.accept(self.event("m2", "今天天气不错")))
+        self.assertFalse(bridge.conversations["bot:88:group:9"].group_queue)
+        bridge.process.assert_not_awaited()
+
+    async def test_ambient_question_is_a_candidate(self):
+        bridge = self.bridge()
+        queued = []
+        async def fake_process(state):
+            queued.append(state.group_queue[-1])
+        bridge.process = fake_process
+        self.assertTrue(bridge.accept(self.event("m3", "这个方案可行吗？")))
+        await asyncio.sleep(0)
+        self.assertEqual(len(queued), 1)
+
+    async def test_ambient_requires_explicit_group_opt_in(self):
+        bridge = self.bridge(group_ambient_ids=frozenset())
+        bridge.process = AsyncMock()
+        self.assertTrue(bridge.accept(self.event("m4", "这个方案可行吗？")))
+        self.assertFalse(bridge.conversations["bot:88:group:9"].group_queue)
+
+    async def test_conversation_inertia_makes_a_statement_a_candidate(self):
+        bridge = self.bridge()
+        queued = []
+        async def fake_process(state):
+            queued.append(state.group_queue[-1])
+        bridge.process = fake_process
+        # A plain statement arrives first, creating the conversation state.
+        bridge.accept(self.event("m5", "今天天气不错"))
+        state = bridge.conversations["bot:88:group:9"]
+        state.group_activity.append((time.monotonic(), True))  # the bot just spoke
+        self.assertTrue(bridge.accept(self.event("m6", "嗯，那就这样吧")))
+        await asyncio.sleep(0)
+        self.assertEqual(len(queued), 1)
+
+    async def test_replying_to_the_bot_is_a_hard_call(self):
+        bridge = self.bridge()
+        bridge.bot_message_ids.append("77")
+        queued = []
+        async def fake_process(state):
+            queued.append(state.group_queue[-1])
+        bridge.process = fake_process
+        self.assertTrue(bridge.accept(self.event("m7", "那怎么办", reply="77")))
+        await asyncio.sleep(0)
+        self.assertTrue(queued[0].directed)
+
+    def test_parse_message_records_the_quoted_id(self):
+        settings = QqSettings(allowed_group_ids=frozenset({9}))
+        incoming = qq_bridge.parse_message(self.event("m8", "那这个呢", reply="55"), 88, settings)
+        self.assertIsNotNone(incoming)
+        self.assertEqual(incoming.reply_to, "55")
+        self.assertFalse(incoming.directed)
+
+
 class QqSocketTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         # Simulated QQ accounts must never enter the user's durable chat stream.
@@ -517,7 +616,8 @@ class QqSocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("第三人称资料", calls[0][2]["system_prompt"])
         self.assertIn("不要假定图片人物就是用户",
                       calls[0][2]["system_prompt"])
-        self.assertIn("像回应朋友分享", calls[1][2]["emotion_context"])
+        self.assertIn("对方只是分享图片", calls[1][2]["emotion_context"])
+        self.assertIn("不罗列物件", calls[1][2]["emotion_context"])
         self.assertEqual(bridge.send_reply.await_args.args[1], "这朵玫瑰像是特意留给人的。")
 
     async def test_image_failure_retries_same_image(self):
@@ -550,7 +650,6 @@ class QqSocketTests(unittest.IsolatedAsyncioTestCase):
     async def test_planner_voice_choice_routes_only_short_private_reply(self):
         with patch.object(qq_bridge.PlannerSettings, "load", return_value=PlannerSettings(enabled=True)):
             bridge = QqBridge(QqSettings(allowed_private_ids=frozenset({42}),
-                                         voice_private_ids=frozenset({42}),
                                          private_cooldown_seconds=0, quiet_seconds=0))
         bridge.send_reply = AsyncMock(return_value=True)
         state = Conversation(Incoming("private", 42, None, "1", "说给我听"), pending=["说给我听"])
@@ -563,6 +662,80 @@ class QqSocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.send_reply.await_args.args[1], "好好休息，晚安。")
         self.assertTrue(bridge.send_reply.await_args.kwargs["voice"])
         self.assertEqual(state.context.history[-1]["content"], "好好休息，晚安。")
+
+    async def test_text_request_blocks_planner_voice_at_high_confidence(self):
+        with patch.object(qq_bridge.PlannerSettings, "load", return_value=PlannerSettings(enabled=True)):
+            bridge = QqBridge(QqSettings(allowed_private_ids=frozenset({42}),
+                                         private_cooldown_seconds=0, quiet_seconds=0))
+        bridge.send_reply = AsyncMock(return_value=True)
+        state = Conversation(Incoming("private", 42, None, "v1", "别发语音，用文字说"),
+                             pending=["别发语音，用文字说"])
+        with patch.object(qq_bridge, "load_settings", return_value=LlmSettings()), \
+             patch.object(qq_bridge, "load_key", return_value="test-key"), \
+             patch.object(qq_bridge, "plan_turn",
+                          return_value=TurnPlan(confidence=0.99, delivery="voice")), \
+             patch.object(qq_bridge, "invoke_stage", return_value="好，用文字。"):
+            await bridge.process(state)
+        bridge.send_reply.assert_awaited_once()
+        self.assertFalse(bridge.send_reply.await_args.kwargs.get("voice", False))
+
+    async def test_planner_owns_delivery_switch_trusts_the_planner(self):
+        with patch.object(qq_bridge.PlannerSettings, "load",
+                          return_value=PlannerSettings(enabled=True,
+                                                       planner_owns_delivery=True)):
+            bridge = QqBridge(QqSettings(allowed_private_ids=frozenset({42}),
+                                         private_cooldown_seconds=0, quiet_seconds=0))
+        bridge.send_reply = AsyncMock(return_value=True)
+        state = Conversation(Incoming("private", 42, None, "o1", "别发语音，用文字说"),
+                             pending=["别发语音，用文字说"])
+        with patch.object(qq_bridge, "load_settings", return_value=LlmSettings()), \
+             patch.object(qq_bridge, "load_key", return_value="test-key"), \
+             patch.object(qq_bridge, "plan_turn",
+                          return_value=TurnPlan(confidence=0.9, delivery="voice")), \
+             patch.object(qq_bridge, "invoke_stage", return_value="晚安。"):
+            await bridge.process(state)
+        bridge.send_reply.assert_awaited_once()
+        self.assertTrue(bridge.send_reply.await_args.kwargs.get("voice", False))
+
+    async def test_one_off_voice_request_does_not_stick_to_later_turns(self):
+        with patch.object(qq_bridge.PlannerSettings, "load", return_value=PlannerSettings(enabled=True)):
+            bridge = QqBridge(QqSettings(allowed_private_ids=frozenset({42}),
+                                         private_cooldown_seconds=0, quiet_seconds=0))
+        bridge.send_reply = AsyncMock(return_value=True)
+        state = Conversation(Incoming("private", 42, None, "v2", "今天有点累"),
+                             pending=["今天有点累"])
+        state.context.history.extend([
+            {"role": "user", "content": "用语音说"},
+            {"role": "assistant", "content": "好。"},
+        ])
+        with patch.object(qq_bridge, "load_settings", return_value=LlmSettings()), \
+             patch.object(qq_bridge, "load_key", return_value="test-key"), \
+             patch.object(qq_bridge, "plan_turn",
+                          return_value=TurnPlan(confidence=0.9, delivery="text")), \
+             patch.object(qq_bridge, "invoke_stage", return_value="那就早点休息。"):
+            await bridge.process(state)
+        bridge.send_reply.assert_awaited_once()
+        self.assertFalse(bridge.send_reply.await_args.kwargs.get("voice", False))
+
+    async def test_standing_mode_survives_without_planner_voice(self):
+        with patch.object(qq_bridge.PlannerSettings, "load", return_value=PlannerSettings(enabled=True)):
+            bridge = QqBridge(QqSettings(allowed_private_ids=frozenset({42}),
+                                         private_cooldown_seconds=0, quiet_seconds=0))
+        bridge.send_reply = AsyncMock(return_value=True)
+        state = Conversation(Incoming("private", 42, None, "v3", "晚安"),
+                             pending=["晚安"])
+        state.context.history.extend([
+            {"role": "user", "content": "以后都用语音吧"},
+            {"role": "assistant", "content": "好。"},
+        ])
+        with patch.object(qq_bridge, "load_settings", return_value=LlmSettings()), \
+             patch.object(qq_bridge, "load_key", return_value="test-key"), \
+             patch.object(qq_bridge, "plan_turn",
+                          return_value=TurnPlan(confidence=0.9, delivery="text")), \
+             patch.object(qq_bridge, "invoke_stage", return_value="晚安，早点睡。"):
+            await bridge.process(state)
+        bridge.send_reply.assert_awaited_once()
+        self.assertTrue(bridge.send_reply.await_args.kwargs["voice"])
 
     async def test_failed_generation_can_be_retried_without_reentering_text(self):
         from model_routes import ModelRoutesFailed
@@ -748,8 +921,10 @@ class QqSocketTests(unittest.IsolatedAsyncioTestCase):
             state = bridge.conversations["bot:88:group:9"]
             await asyncio.wait_for(state.task, timeout=3)
         bridge.send_reply.assert_awaited_once()
-        self.assertTrue(model.call_args.kwargs["emotion_context"].startswith("普通对话只输出"))
-        self.assertIn("不要用（）或()写动作", model.call_args.kwargs["emotion_context"])
+        context = model.call_args.kwargs["emotion_context"]
+        self.assertTrue(context.startswith("【本轮表达简报】"))
+        self.assertIn("普通对话只输出要说出口的对白", context)
+        self.assertIn("不用（）或()写动作", context)
         self.assertEqual(len(state.context.history), 2)
         self.assertEqual(bridge.group_timeline.recent(bot_id=88, group_id=9)[-1]["content"],
                          "我觉得值得试试。")
@@ -1347,19 +1522,15 @@ class QqSocketTests(unittest.IsolatedAsyncioTestCase):
         bridge.action.assert_awaited_once_with("send_group_msg", {
             "group_id": 9, "message": "大家好", "auto_escape": True})
 
-    async def test_group_voice_uses_record_only_for_allowed_directed_turn(self):
+    async def test_group_voice_uses_record_for_directed_and_passive_replies(self):
         with patch.object(qq_bridge.PlannerSettings, "load",
                           return_value=PlannerSettings(agent_v2_enabled=True)):
             bridge = QqBridge(QqSettings(allowed_group_ids=frozenset({9}),
-                                         voice_group_ids=frozenset({9}),
                                          group_cooldown_seconds=0))
         paths = []
         async def fake_action(name, params, **kwargs):
             self.assertEqual(name, "send_group_msg")
             self.assertEqual(params["group_id"], 9)
-            if isinstance(params["message"], str):
-                self.assertEqual(params["message"], "文字回复")
-                return {"message_id": 2}
             self.assertEqual(params["message"][0]["type"], "record")
             uri_path = unquote(urlparse(params["message"][0]["data"]["file"]).path)
             path = Path(uri_path.lstrip("/") if os.name == "nt" else uri_path)
@@ -1374,14 +1545,13 @@ class QqSocketTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await bridge.send_reply(
                 Incoming("group", 42, 9, "g2", "普通群消息", directed=False),
                 "文字回复", voice=True))
-        self.assertEqual(tts.call_count, 1)
+        self.assertEqual(tts.call_count, 2)
         self.assertFalse(paths[0].exists())
 
     async def test_group_voice_synthesis_failure_does_not_post_text(self):
         with patch.object(qq_bridge.PlannerSettings, "load",
                           return_value=PlannerSettings(agent_v2_enabled=True)):
             bridge = QqBridge(QqSettings(allowed_group_ids=frozenset({9}),
-                                         voice_group_ids=frozenset({9}),
                                          group_cooldown_seconds=0))
         bridge.action = AsyncMock(return_value={"message_id": 1})
         with patch.object(qq_bridge, "synthesize_qq_voice", side_effect=RuntimeError("offline")):
@@ -1395,7 +1565,6 @@ class QqSocketTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(qq_bridge.PlannerSettings, "load",
                           return_value=PlannerSettings(agent_v2_enabled=True)):
             bridge = QqBridge(QqSettings(allowed_group_ids=frozenset({9}),
-                                         voice_group_ids=frozenset({9}),
                                          group_cooldown_seconds=0, quiet_seconds=0))
         current = Incoming("group", 42, 9, "group-voice", "用语音介绍一下自己")
         state = Conversation(current, pending=[qq_bridge.group_message_line(current)])
@@ -1407,6 +1576,54 @@ class QqSocketTests(unittest.IsolatedAsyncioTestCase):
              patch.object(qq_bridge, "invoke_stage", return_value="各位好，我是庄方宜。"):
             await bridge.process(state)
         self.assertTrue(bridge.send_reply.await_args.kwargs["voice"])
+
+    async def test_planner_may_choose_group_voice_without_explicit_request(self):
+        from zhuangfy.agent_v2.planner import PlanDecision
+        with patch.object(qq_bridge.PlannerSettings, "load",
+                          return_value=PlannerSettings(agent_v2_enabled=True)):
+            bridge = QqBridge(QqSettings(allowed_group_ids=frozenset({9}),
+                                         group_cooldown_seconds=0, quiet_seconds=0))
+        current = Incoming("group", 43, 9, "group-choice", "小庄，你好", directed=False)
+        state = Conversation(current, pending=[qq_bridge.group_message_line(current)])
+        bridge.send_reply = AsyncMock(return_value=True)
+        with patch.object(qq_bridge, "load_settings", return_value=LlmSettings()), \
+             patch.object(qq_bridge, "load_key", return_value="test-key"), \
+             patch.object(qq_bridge, "plan_turn_v2", return_value=PlanDecision(
+                 action="reply", confidence=.9, delivery="voice")), \
+             patch.object(qq_bridge, "invoke_stage", return_value="你好，大家。"):
+            await bridge.process(state)
+        self.assertTrue(bridge.send_reply.await_args.kwargs["voice"])
+
+    async def test_voice_is_available_to_other_admitted_private_account(self):
+        with patch.object(qq_bridge.PlannerSettings, "load", return_value=PlannerSettings()):
+            bridge = QqBridge(QqSettings(allowed_private_ids=frozenset({42, 43}),
+                                         private_cooldown_seconds=0))
+        bridge.action = AsyncMock(return_value={"message_id": 1})
+        with patch.object(qq_bridge, "synthesize_qq_voice", return_value=b"RIFF1234WAVE") as tts:
+            self.assertTrue(await bridge.send_reply(
+                Incoming("private", 43, None, "other-user", "用语音说"), "你好", voice=True))
+        tts.assert_called_once_with("你好")
+        self.assertEqual(bridge.action.await_args.args[0], "send_private_msg")
+        self.assertEqual(bridge.action.await_args.args[1]["message"][0]["type"], "record")
+
+    async def test_voice_channel_switches_disable_synthesis(self):
+        with patch.object(qq_bridge.PlannerSettings, "load", return_value=PlannerSettings()):
+            bridge = QqBridge(QqSettings(allowed_private_ids=frozenset({43}),
+                                         allowed_group_ids=frozenset({9}),
+                                         private_voice_enabled=False,
+                                         group_voice_enabled=False,
+                                         private_cooldown_seconds=0,
+                                         group_cooldown_seconds=0))
+        bridge.action = AsyncMock(return_value={"message_id": 1})
+        with patch.object(qq_bridge, "synthesize_qq_voice") as tts:
+            self.assertTrue(await bridge.send_reply(
+                Incoming("private", 43, None, "disabled-p", "用语音说"), "文字", voice=True))
+            self.assertTrue(await bridge.send_reply(
+                Incoming("group", 43, 9, "disabled-g", "用语音说", directed=True),
+                "文字", voice=True))
+        tts.assert_not_called()
+        self.assertTrue(all(isinstance(call.args[1]["message"], str)
+                            for call in bridge.action.await_args_list))
 
     async def test_agent_v2_replyer_receives_social_intent(self):
         from zhuangfy.agent_v2.planner import PlanDecision
@@ -1442,10 +1659,21 @@ class QqSocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.action.await_count, 2)
         self.assertEqual(len(bridge.limiter.sent_hours[incoming.scope]), 1)
 
+    async def test_injected_synthesis_is_not_given_transport_or_identity(self):
+        voice = Mock(return_value=b"RIFF1234WAVE")
+        with patch.object(qq_bridge.PlannerSettings, "load", return_value=PlannerSettings()):
+            bridge = QqBridge(QqSettings(allowed_private_ids=frozenset({42}),
+                                         private_cooldown_seconds=0), synthesize=voice)
+        bridge.action = AsyncMock(return_value={"message_id": 1})
+        incoming = Incoming("private", 42, None, "1", "voice")
+        self.assertTrue(await bridge.send_reply(incoming, "hello", voice=True))
+        voice.assert_called_once_with("hello")
+        bridge.action.assert_awaited_once()
+        self.assertEqual(bridge.action.await_args.args[1]["message"][0]["type"], "record")
+
     async def test_voice_reply_uses_record_segment_once_and_cleans_temporary_wav(self):
         with patch.object(qq_bridge.PlannerSettings, "load", return_value=PlannerSettings()):
             bridge = QqBridge(QqSettings(allowed_private_ids=frozenset({42}),
-                                         voice_private_ids=frozenset({42}),
                                          private_cooldown_seconds=0))
         incoming = Incoming("private", 42, None, "1", "给我听听")
         paths = []
@@ -1468,7 +1696,6 @@ class QqSocketTests(unittest.IsolatedAsyncioTestCase):
     async def test_voice_synthesis_failure_falls_back_to_single_text_reply(self):
         with patch.object(qq_bridge.PlannerSettings, "load", return_value=PlannerSettings()):
             bridge = QqBridge(QqSettings(allowed_private_ids=frozenset({42}),
-                                         voice_private_ids=frozenset({42}),
                                          private_cooldown_seconds=0))
         bridge.action = AsyncMock(return_value={"message_id": 1})
         with patch.object(qq_bridge, "synthesize_qq_voice", side_effect=RuntimeError("offline")):
