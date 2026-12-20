@@ -34,7 +34,7 @@ flowchart LR
 | 2. 一轮对话 | [`chat_worker.py`](../SenseVoice/chat_worker.py)、[`qq_bridge.py`](../SenseVoice/qq_bridge.py)、[`planner.py`](../src/zhuangfy/agent_v2/planner.py)、[`replyer.py`](../src/zhuangfy/agent_v2/replyer.py) | 输入怎样变成规划、工具和回复？ |
 | 3. 人格与记忆 | [`PROMPTS.md`](PROMPTS.md)、[`persona/`](../src/zhuangfy/persona/)、[`memory-service.md`](architecture/memory-service.md) | 角色提示词、真实用户资料、剧情知识的边界在哪里？ |
 | 4. 观察与验证 | [`chat_stream.py`](../SenseVoice/chat_stream.py)、[`activity_log.py`](../src/zhuangfy/observability/activity_log.py)、[`tests/`](../tests/) | 怎样区分模型输出、宿主决定和投递成功？ |
-| 5. 实验分支 | 本文的“分支地图”，再到 PR #54 工作树 | 哪些还不是 `main` 的默认引擎？ |
+| 5. 实验历史 | [技术地图](learning/TECHNICAL-MAP.md) 与 [PR #54](https://github.com/Pyrivelle/SpringsReturn/pull/54) | 哪些实验功能未进入 v0.5.0？ |
 
 若只想先运行和使用，读 [用户指南](user-guide/README.md)。若想修改代码，先读 [技术地图](learning/TECHNICAL-MAP.md) 并沿一个具体调用链走。要讨论共享骨架、模块边界与重构顺序，读 [骨架与模块耦合盘点](architecture/modular-skeleton-assessment.md)。其他专题设计稿在 `docs/architecture/`，但早期文档可能仍写着“尚未接入”；遇到冲突以当前代码和配置为准。
 
@@ -56,7 +56,7 @@ flowchart LR
 
 ## 核对工作树
 
-v0.5.0 的源码分支是 `refactor/springsreturn-v0.5.0`。在仓库根目录运行以下命令，核对本机版本和改动。已运行的桌面和服务进程可能仍使用启动时的版本。
+v0.5.0 源码位于默认分支 `main`。在仓库根目录运行以下命令，核对本机版本和改动。已运行的桌面和服务进程可能仍使用启动时的版本。
 
 ```powershell
 git status --short

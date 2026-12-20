@@ -26,10 +26,10 @@ SpringsReturn 是以庄方宜为角色的本地对话程序。桌面文字、语
 
 ### 从源码建立 Windows 环境
 
-首次获取 v0.5.0 时，在空的工作位置打开 PowerShell，检出本次重构分支。已有源码的用户可直接进入仓库根目录。
+默认分支 `main` 已包含 v0.5.0。首次获取源码时，在目标目录的上一级打开 PowerShell。已有源码的用户可直接进入仓库根目录。
 
 ```powershell
-git clone --branch refactor/springsreturn-v0.5.0 --single-branch https://github.com/Pyrivelle/SpringsReturn.git
+git clone https://github.com/Pyrivelle/SpringsReturn.git
 Set-Location .\SpringsReturn
 ```
 
@@ -50,6 +50,8 @@ $py = '.\SenseVoice\.venv\Scripts\python.exe'
 
 仓库包含对话核心、Qt 桌面、QQ 桥接、[独立记忆服务](packages/memory-service/README.md)、示例插件和测试。SnowLuma、GPT-SoVITS、SenseVoice 模型以及角色音频需要自行准备。密钥、本机路径配置、账号、聊天记录和记忆库都留在本地。
 
+目前可以从 [plugins/skills](plugins/skills) 加载文字统计、联网搜索等 QQ 工具。语音合成、识别、记忆和平台接入的集成方式见[能力与插件边界](docs/architecture/v0.5.0.md#能力与插件边界)。
+
 ## 从哪里开始读
 
 - 从 [v0.5.0 架构与运行说明](docs/architecture/v0.5.0.md) 查看模块归属、插件接入、数据目录和 WebViewer 后续计划。
@@ -59,7 +61,7 @@ $py = '.\SenseVoice\.venv\Scripts\python.exe'
 - 实际使用：读 [用户指南](docs/user-guide/README.md)。
 - 修改项目：先读 [AGENTS.md](AGENTS.md)；角色规则见 [PROMPTS.md](docs/PROMPTS.md)。
 
-旧入口 `SenseVoice/启动界面.cmd` 仍可使用。PR #54 的原生 Maisaka Hybrid 保留在独立实验分支。本版本不自动迁移账号、历史数据或模型，也不接管正在运行的 QQ 桥接。
+旧入口 `SenseVoice/启动界面.cmd` 仍可使用。[PR #54](https://github.com/Pyrivelle/SpringsReturn/pull/54) 记录了原生 Maisaka Hybrid 实验，v0.5.0 未合入该引擎。本版本不自动迁移账号、历史数据或模型，也不接管正在运行的 QQ 桥接。
 
 ## 贡献与许可证
 

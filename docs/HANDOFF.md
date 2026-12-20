@@ -2,7 +2,7 @@
 
 ## 2026-12-20 v0.5.0 源码整理
 
-`refactor/springsreturn-v0.5.0` 从 `main` 的 `f387b80` 分出，收录对话核心、桌面和 QQ 适配、工具插件、独立记忆包、测试及文档。PR #54 的实验引擎仍在独立分支。以下各节的分支、未提交改动和进程状态是当日记录。
+GitHub 只保留 `main`。v0.5.0 的源码提交 [`ea3218d`](https://github.com/Pyrivelle/SpringsReturn/commit/ea3218db9cded7edbe3c3031175ac82838cedec1) 直接接续 `f387b80`，包含对话核心、桌面和 QQ 适配、工具插件、独立记忆包、测试及文档。旧分支清理前已在本地验证完整备份。[PR #54](https://github.com/Pyrivelle/SpringsReturn/pull/54) 的实验引擎未合入。以下各节的分支、未提交改动和进程状态是当日记录。
 
 首次检出请按[源码安装](../README.md#从源码建立-windows-环境)建立环境，运行 `.\SpringsReturn.cmd check`。已有安装可[关联外部资源](architecture/v0.5.0.md#沿用现有安装)。发布源码不迁移本机数据，也不切换运行中的服务。
 

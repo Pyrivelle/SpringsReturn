@@ -1,12 +1,12 @@
 # SpringsReturn 当前架构
 
-**2026-12-15 · v0.5.0**　[对话核心、默认桌面宿主与插件边界](architecture/v0.5.0.md) 记录本轮实现和验收。`src/zhuangfy/application/` 提供无 Qt 的共同对话流程。Qt 仍负责托盘、设备、服务管理和到期轮询。下文保留之前的架构背景及实验分支说明。
+**2026-12-20 · v0.5.0 · `main`**　[对话核心、默认桌面宿主与插件边界](architecture/v0.5.0.md) 记录本轮实现和验收。`src/zhuangfy/application/` 提供无 Qt 的共同对话流程。Qt 仍负责托盘、设备、服务管理和到期轮询。GitHub 只保留 `main`。下文有关 [PR #54](https://github.com/Pyrivelle/SpringsReturn/pull/54) 的内容是历史实验记录，完整 Hybrid 引擎未合入。
 
 2026-11-22 设计补充：[统一记忆服务：签名隔离、能力分配与 ZhuangFY 替换实施方案](architecture/unified-memory-signature-plan.md)。这是待实施方案；本轮未切换运行服务或迁移数据库。
 
 2026-11-21 更新：长期记忆实现已迁入独立包 [`packages/memory-service`](../packages/memory-service/README.md)。`src/zhuangfy/memory` 保留兼容导入与服务入口，关系扩展仍在 SpringsReturn，独立包不再直接依赖 `relationship` 或项目 `Paths`。新增 v2 统一查询、原始对话分块索引和本地 HTTP Embedding；旧 v1 协议保留。当前运行服务尚未重启，DSH 尚未接入。
 
-状态基准：2026-10-27。项目仓库为 `https://github.com/Pyrivelle/SpringsReturn.git`。本文区分 `main` 与尚未合并的 PR #54；代码是最终依据，运行状态以每次本机检查为准。[当前交接](HANDOFF.md) 记录具体工作树与测试。`docs/architecture/` 中的专题文档可作设计背景，其中有些早期“尚未接入”描述已经过时。
+状态基准：2026-10-27。项目仓库为 `https://github.com/Pyrivelle/SpringsReturn.git`。当前实现以 `main` 的源码为准，运行状态以每次本机检查为准。[当前交接](HANDOFF.md) 记录具体工作树与测试。`docs/architecture/` 中的专题文档可作设计背景，其中有些早期“尚未接入”描述已经过时。
 
 ## 代码与进程边界
 

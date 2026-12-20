@@ -91,16 +91,11 @@ Timeline 保存 `received`、`generated`、`delivered` 等事件状态。Curator
 | 网络搜索 | `skills_settings.json` 和供应商凭据 | 同时核对插件授权和本轮权限 |
 | Planner 主导语音实验 | `planner_owns_delivery` | 见[投递对照](../qq-voice-delivery.md) |
 
-## 9. Git 分支与实验范围
+## 9. 主分支与历史实验
 
-| 位置/分支 | 当前职责 | 阅读时注意 |
-| --- | --- | --- |
-| `refactor/springsreturn-v0.5.0` | 重构版桌面、QQ 与独立文字入口 | 共享流程在 `src/zhuangfy/application/` |
-| `main` | 常规桌面和自有 QQ 引擎 | v0.5.0 从 `f387b80` 分出 |
-| 独立工作树的 `test/pr54-hybrid` | PR #54 的原生 Maisaka Hybrid 预览 | 含上游固定子模块；不在当前 `main` 默认运行链 |
-| 其他本地/远端分支 | 历史功能或实验分支 | 名称只是 Git 引用，不能据此判断服务正在运行 |
+GitHub 只保留 `main`。v0.5.0 的 Qt 桌面、QQ 桥接和独立文字入口共用 `src/zhuangfy/application/` 下的代码。旧的本地检出可能仍在运行其他版本。
 
-PR #54 通过独立 Worker 运行 MaiBot/Maisaka 的原生 Planner/Replyer，但 ZhuangFY 宿主仍掌握身份、记忆、权限、OneBot 投递和确认。它需要独占 QQ 通道与显式授权的预览对象，不能与主 QQ 桥接并行连接同一账号。主分支虽有 `maisaka_port/` 两个门控组件的移植，**不等于** PR #54 的完整 Hybrid 已合并。更多背景见 `ARCHITECTURE.md` 和 `HANDOFF.md`，读旧快照时留意日期。
+[PR #54](https://github.com/Pyrivelle/SpringsReturn/pull/54) 记录了原生 Maisaka Hybrid 实验。实验采用独立 Worker 运行上游 Planner 和 Replyer，由宿主管理身份、记忆、权限和 OneBot 投递确认。`main` 中的 `maisaka_port/` 包含两个移植的门控组件，完整 Hybrid 引擎未合入。相关记录见[架构](../ARCHITECTURE.md)与[历史交接](../HANDOFF.md)。
 
 ## 10. 开发与排错习惯
 
