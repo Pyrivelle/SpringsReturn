@@ -1,0 +1,16 @@
+{
+  "ws_url": "ws://127.0.0.1:3001/",
+  "allowed_private_ids": [],
+  "allow_all_private": false,
+  "allowed_group_ids": [],
+  "group_participation": {},
+  "group_context_messages": {},
+  "group_features": {},
+  "private_voice_enabled": true,
+  "group_voice_enabled": true,
+  "private_cooldown_seconds": 5,
+  "group_cooldown_seconds": 12,
+  "private_max_replies_per_hour": 30,
+  "group_max_replies_per_hour": 8,
+  "private_max_reply_parts": 3
+}

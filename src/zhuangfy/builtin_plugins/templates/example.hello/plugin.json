@@ -1,0 +1,18 @@
+{
+  "manifest_version": 1,
+  "id": "example.hello",
+  "name": "本地问候",
+  "version": "1.0.0",
+  "sdk_version": 1,
+  "entry": "plugin.py",
+  "requires": [],
+  "permissions": [
+    "command.register"
+  ],
+  "components": [
+    {
+      "kind": "command",
+      "name": "hello"
+    }
+  ]
+}

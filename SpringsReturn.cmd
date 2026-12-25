@@ -1,13 +1,16 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-if not exist "SenseVoice\.venv\Scripts\python.exe" (
+set "PYTHONPATH=%CD%\src"
+set "PYTHONNOUSERSITE=1"
+if not exist ".venv\Scripts\python.exe" (
   echo SpringsReturn environment missing. See README.md.
   pause
   exit /b 1
 )
 if "%~1"=="" (
-  start "" "SenseVoice\.venv\Scripts\pythonw.exe" -m zhuangfy desktop
+  start "" ".venv\Scripts\pythonw.exe" -B -m zhuangfy desktop
   exit /b
 )
-"SenseVoice\.venv\Scripts\python.exe" -m zhuangfy %*
+".venv\Scripts\python.exe" -B -m zhuangfy %*
+exit /b %errorlevel%

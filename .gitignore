@@ -17,6 +17,12 @@ Sakura-source/
 build/
 dist/
 **/.pytest_cache/
+*.py[cod]
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
 **/.vscode/
 
 # Local model data, recordings, account credentials and personal settings.
@@ -51,6 +57,8 @@ dist/
 **/gpt_sovits_settings.json
 data/*
 !data/.gitkeep
+**/direct/desktop.lock
+**/direct/tools.json
 storage_location.json
 storage_migration_result.json
 
@@ -61,6 +69,8 @@ storage_migration_result.json
 
 # Local skill grants; never commit enabled external plugin policies.
 **/skills_settings.json
+/plugins/extensions/*
+!/plugins/extensions/README.md
 
 # Local B1 autonomy permissions and durable task database.
 **/autonomy_settings.json

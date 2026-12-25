@@ -30,7 +30,8 @@ class WindowPreferences:
 
 def load_preferences(path: Path = SETTINGS_FILE) -> WindowPreferences:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        source = Paths.current().settings_source(path)
+        raw = json.loads(source.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, dict) or set(raw) != {"width", "height"}:
             raise ValueError("窗口设置格式错误")
         return WindowPreferences(raw["width"], raw["height"]).validated()

@@ -8,8 +8,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from uuid import uuid4
 
 from . import chatgpt_subscription as subscription
 from .providers import ENV_FILE, ROOT, LlmSettings, load_settings
@@ -18,7 +19,6 @@ from .routes import (IDENTIFIER, MAX_ROUTES, STAGES, ModelCandidate,
                      ModelRoutes, StagePolicy, load_routes, save_routes)
 
 REGISTRY_FILE = ROOT / "model_registry.json"
-MEMORY_RUNTIME_FILE = Paths.current().project_data_root / "memory_runtime.json"
 MAX_PROVIDERS = 12
 MAX_MODELS = 40
 
@@ -48,6 +48,7 @@ class RegisteredModel:
     enabled: bool = True
     thinking: str = "auto"  # auto preserves the provider's current behavior.
     reasoning_effort: str = ""
+    image_input: bool | None = None
 
     def validated(self) -> "RegisteredModel":
         if not IDENTIFIER.fullmatch(self.id):
@@ -56,14 +57,17 @@ class RegisteredModel:
             raise ValueError("请填写模型名称")
         if not IDENTIFIER.fullmatch(self.provider_id):
             raise ValueError("模型引用了无效供应商")
-        if not self.model_id.strip() or len(self.model_id) > 200:
-            raise ValueError("请填写 API 模型 ID")
+        if not self.model_id.strip() or len(self.model_id) > 200 or not self.model_id.isprintable():
+            raise ValueError("请填写有效的模型 ID，最多 200 个字符")
         if type(self.enabled) is not bool:
             raise ValueError("模型启用状态无效")
         if self.thinking not in {"auto", "enabled", "disabled"}:
             raise ValueError("模型思考模式无效")
+        if self.image_input is not None and type(self.image_input) is not bool:
+            raise ValueError("图片输入设置无效")
         return RegisteredModel(self.id, self.name.strip(), self.provider_id,
-                               self.model_id.strip(), self.enabled, self.thinking, self.reasoning_effort)
+                               self.model_id.strip(), self.enabled, self.thinking, self.reasoning_effort,
+                               self.image_input)
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,36 @@ class ModelRegistry:
     vision: tuple[str, ...] = ()
     memory: str = ""
     stage_efforts: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    def with_model(self, provider_id: str, model_id: str) -> tuple["ModelRegistry", RegisteredModel]:
+        """Remember only a chosen API model, scoped to one connection/account."""
+        model_id = model_id.strip()
+        if not any(p.id == provider_id for p in self.providers):
+            raise ValueError("请先选择供应商连接")
+        matches = [item for item in self.models
+                   if item.provider_id == provider_id and item.model_id == model_id]
+        for item in matches:
+            if item.enabled:
+                return self, item
+        if matches:
+            raise ValueError("这个模型已停用，请在供应商与账号中编辑并启用")
+        if len(self.models) >= MAX_MODELS:
+            raise ValueError(f"已保存 {MAX_MODELS} 个模型，请先删除不再使用的模型")
+        name = model_id.rsplit("/", 1)[-1] or model_id
+        model = RegisteredModel("model_" + uuid4().hex[:16], name[:80], provider_id, model_id).validated()
+        return replace(self, models=self.models + (model,)), model
+
+    def with_primary(self, stage: str, identifier: str) -> "ModelRegistry":
+        """Replace just the first choice. Do not turn the old account into a fallback."""
+        if stage not in ("reply", "vision"):
+            raise ValueError("请选择回复或识图")
+        backups = tuple(name for name in getattr(self, stage)[1:] if name != identifier)
+        assigned = (identifier, *backups)
+        efforts = dict(self.stage_efforts)
+        kept = {name: effort for name, effort in efforts.pop(stage, {}).items() if name in assigned}
+        if kept:
+            efforts[stage] = kept
+        return replace(self, **{stage: assigned}, stage_efforts=efforts).validated()
 
     def validated(self) -> "ModelRegistry":
         if len(self.providers) > MAX_PROVIDERS or len(self.models) > MAX_MODELS:
@@ -113,8 +147,8 @@ class ModelRegistry:
                         not isinstance(effort, str) or
                         (effort and effort not in subscription.reasoning_levels(model.model_id))):
                     raise ValueError(f"{stage} 的模型 {name} 推理等级无效")
-        if not self.planner or not self.reply:
-            raise ValueError("Planner 和回复至少各需要一个启用模型")
+        if not self.reply:
+            raise ValueError("回复至少需要一个启用模型")
         if self.memory and (self.memory not in models or not models[self.memory].enabled):
             raise ValueError("记忆整理引用了不存在或未启用的模型")
         if self.memory and providers[models[self.memory].provider_id].kind == subscription.PROVIDER:
@@ -140,16 +174,16 @@ class ModelRegistry:
                                                  provider.base_url, model.model_id,
                                                  thinking=model.thinking,
                                                  planner_format=matching.planner_format if matching else "auto",
-                                                 reasoning_effort=effort))
+                                                 reasoning_effort=effort, image_input=model.image_input))
             policies[stage] = StagePolicy(
                 tuple(candidates), old.retries, old.retry_delay,
                 old.timeout, old.total_timeout)
         return ModelRoutes(**policies).validated()
 
 
-def _initial_registry() -> ModelRegistry:
+def _initial_registry(*, active_only: bool = False) -> ModelRegistry:
     """Import existing routes without changing either legacy settings file."""
-    routes = load_routes()
+    routes = load_routes(stages=("reply", "vision")) if active_only else load_routes()
     providers: list[ProviderConnection] = []
     models: list[RegisteredModel] = []
     by_endpoint: dict[tuple[str, str], str] = {}
@@ -157,7 +191,8 @@ def _initial_registry() -> ModelRegistry:
     stage_efforts: dict[str, dict[str, str]] = {}
 
     def add_model(identifier: str, kind: str, url: str, model_id: str,
-                  enabled: bool = True, thinking: str = "auto", reasoning_effort: str = "") -> str:
+                  enabled: bool = True, thinking: str = "auto", reasoning_effort: str = "",
+                  image_input: bool | None = None) -> str:
         endpoint = (kind, url)
         provider_id = by_endpoint.get(endpoint)
         if provider_id is None:
@@ -174,7 +209,7 @@ def _initial_registry() -> ModelRegistry:
             return identifier
         models.append(RegisteredModel(identifier, model_id.rsplit("/", 1)[-1],
                                       provider_id, model_id,
-                                      enabled, thinking, reasoning_effort))
+                                      enabled, thinking, reasoning_effort, image_input))
         return identifier
 
     for stage in STAGES:
@@ -182,7 +217,8 @@ def _initial_registry() -> ModelRegistry:
         for candidate in routes.for_stage(stage).candidates:
             identifier = add_model(candidate.id, candidate.provider,
                                    candidate.base_url, candidate.model,
-                                   candidate.enabled, candidate.thinking, candidate.reasoning_effort)
+                                   candidate.enabled, candidate.thinking, candidate.reasoning_effort,
+                                   candidate.image_input)
             if candidate.enabled:
                 names.append(identifier)
                 if candidate.provider == subscription.PROVIDER:
@@ -190,38 +226,31 @@ def _initial_registry() -> ModelRegistry:
                     if candidate.reasoning_effort != registered.reasoning_effort:
                         stage_efforts.setdefault(stage, {})[identifier] = candidate.reasoning_effort
         assignments[stage] = tuple(names)
-    if not assignments["planner"] or not assignments["reply"]:
+    if not assignments["reply"] or (not active_only and not assignments["planner"]):
         fallback = load_settings()
         identifier = "default_chat"
         add_model(identifier, fallback.provider, fallback.base_url, fallback.model)
-        for stage in ("planner", "reply"):
+        for stage in (("reply",) if active_only else ("planner", "reply")):
             if not assignments[stage]:
                 assignments[stage] = (identifier,)
     memory = ""
-    try:
-        runtime = json.loads(MEMORY_RUNTIME_FILE.read_text(encoding="utf-8"))
-        match = next((m for m in models if m.model_id == runtime.get("model") and
-                      next(p for p in providers if p.id == m.provider_id).base_url ==
-                      runtime.get("base_url")), None)
-        if match:
-            memory = match.id
-        elif runtime.get("model") and runtime.get("base_url"):
-            identifier = "memory_model"
-            memory = add_model(identifier, runtime.get("provider", "siliconflow"),
-                               runtime["base_url"], runtime["model"])
-    except (OSError, ValueError, TypeError, KeyError):
-        pass
     return ModelRegistry(tuple(providers), tuple(models), assignments["planner"],
                          assignments["reply"], assignments["vision"], memory, stage_efforts).validated()
 
 
-def load_registry(path: Path | None = None) -> ModelRegistry:
+def load_registry(path: Path | None = None, *, active_only: bool = False) -> ModelRegistry:
     path = Paths.current().settings_source(path or REGISTRY_FILE)
     if not path.is_file():
-        return _initial_registry()
+        return _initial_registry(active_only=active_only)
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or raw.get("version") != 1:
         raise ValueError("模型管理配置版本无效")
+    if active_only:
+        # Leave dormant assignments in the read-only source. They cannot block
+        # a model deletion or be silently re-enabled by this desktop.
+        raw["planner"], raw["memory"] = [], ""
+        if isinstance(raw.get("stage_efforts"), dict):
+            raw["stage_efforts"].pop("planner", None)
     return ModelRegistry(
         tuple(ProviderConnection(**p) for p in raw["providers"]),
         tuple(RegisteredModel(**m) for m in raw["models"]),
@@ -235,7 +264,7 @@ def save_registry(value: ModelRegistry, path: Path | None = None) -> None:
     path = path or REGISTRY_FILE
     value.validated()
     raw = {"version": 1, "providers": [asdict(p) for p in value.providers],
-           "models": [asdict(m) for m in value.models],
+           "models": [{key: v for key, v in asdict(m).items() if v is not None} for m in value.models],
            **{stage: list(getattr(value, stage)) for stage in STAGES},
            "memory": value.memory}
     if value.stage_efforts:
@@ -280,6 +309,7 @@ def save_provider_key(identifier: str, secret: str, kind: str, base_url: str) ->
     if not value or "\n" in value or "\r" in value:
         raise ValueError("API Key 不能为空且不能包含换行")
     target = _secret_target(kind, base_url)
+    ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
     lines = ENV_FILE.read_text(encoding="utf-8").splitlines() if ENV_FILE.exists() else []
     lines = [line for line in lines if line.partition("=")[0].strip() not in
              {name, name + "_TARGET"}]
@@ -293,21 +323,7 @@ def save_provider_key(identifier: str, secret: str, kind: str, base_url: str) ->
 
 
 def save_assignments(value: ModelRegistry) -> None:
-    """Persist catalog and runtime routes; remember memory choice for next service start."""
-    routes = value.materialize(load_routes())
+    """Persist the local catalog and routes only."""
+    routes = value.materialize(load_routes(stages=("reply", "vision")))
     save_registry(value)
     save_routes(routes)
-    if value.memory and MEMORY_RUNTIME_FILE.is_file():
-        runtime = json.loads(MEMORY_RUNTIME_FILE.read_text(encoding="utf-8"))
-        model = next(m for m in value.models if m.id == value.memory)
-        provider = next(p for p in value.providers if p.id == model.provider_id)
-        runtime.update(profile_id=model.id, provider_id=provider.id,
-                       provider=provider.kind, base_url=provider.base_url,
-                       model=model.model_id)
-        temporary = MEMORY_RUNTIME_FILE.with_suffix(".tmp")
-        try:
-            temporary.write_text(json.dumps(runtime, ensure_ascii=False, indent=2) + "\n",
-                                 encoding="utf-8")
-            os.replace(temporary, MEMORY_RUNTIME_FILE)
-        finally:
-            temporary.unlink(missing_ok=True)

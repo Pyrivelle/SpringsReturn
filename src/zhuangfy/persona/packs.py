@@ -22,8 +22,8 @@ class PersonaPack:
 
 ZHUANG_FANGYI_V1 = PersonaPack(
     id="zhuang_fangyi_v1",
-    name="庄方宜 · 场景驱动 v1",
-    description="参考 MengPaul 的角色 Skill，适配日常陪伴与任务协助。",
+    name="庄方宜 · 简明角色卡",
+    description="由模型理解原作角色，按需参考本地资料。",
     prompt_path=PACK_ROOT / "zhuang_fangyi_v1" / "prompt.md",
 )
 

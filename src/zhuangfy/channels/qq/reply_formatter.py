@@ -66,6 +66,7 @@ def clean_reply(text: str) -> str:
         if line and not _LIST.match(line):
             line = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", line)
         if (line and result and result[-1] and not _LIST.match(line)
+                and "https://" not in line and "https://" not in result[-1]
                 and not _LIST.match(result[-1]) and not line.startswith("#")
                 and not result[-1].startswith("#")):
             previous = result[-1]
@@ -94,7 +95,7 @@ def _paragraphs(text: str) -> list[str]:
 
 
 def _split_sentences(text: str) -> list[str]:
-    if FENCE in text or "~~~" in text or "\n" in text or _LIST.match(text):
+    if FENCE in text or "~~~" in text or "\n" in text or _LIST.match(text) or "https://" in text:
         return [text]
     pieces = [p.strip() for p in re.split(r"(?<=[。！？!?；;])", text) if p.strip()]
     if len(pieces) < 2:
@@ -146,7 +147,11 @@ def _compact_plain_bubble(text: str) -> str:
 def format_qq_reply(reply: str, *, private: bool,
                     max_parts: int = MAX_PARTS) -> tuple[str, list[str]]:
     """One cleaned logical answer and 1-3 physical messages."""
-    cleaned = clean_reply(reply[:MAX_QQ_CHARS])
+    limited = reply[:MAX_QQ_CHARS]
+    if len(reply) > MAX_QQ_CHARS and not reply[MAX_QQ_CHARS].isspace():
+        # A cut query string can point somewhere different from the cited page.
+        limited = re.sub(r"https://\S*$", "…", limited)
+    cleaned = clean_reply(limited)
     if not cleaned:
         return "", []
     parts = split_private_reply(cleaned, max_parts) if private else [cleaned]

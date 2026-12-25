@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 from typing import Protocol
+import urllib.error
 import urllib.request
 
 from .gpt_sovits import SpeechSettings
@@ -39,12 +40,27 @@ class GPTSoVITS:
         return data
 
 
+class SpeechDeviceError(RuntimeError):
+    """A local engine refused inference on its configured device."""
+
+
 def synthesize_wav(provider: SpeechProvider, text: str, *, limit: int = 12_000_000) -> bytes:
     """Blocking adapter for worker threads. Qt keeps its cancellable network client."""
     spec = provider.request(text)
     req = urllib.request.Request(spec.url, data=spec.body,
                                  headers={"Content-Type": spec.content_type}, method="POST")
-    with urllib.request.urlopen(req, timeout=spec.timeout_seconds) as response:
+    try:
+        stream = urllib.request.urlopen(req, timeout=spec.timeout_seconds)
+    except urllib.error.HTTPError as exc:
+        # A running shared service can lose its CUDA context. Do not log the
+        # remote traceback, local reference path or text from the response.
+        if isinstance(provider, GPTSoVITS):
+            with exc:
+                diagnostic = exc.read(8192).lower()
+            if b"cuda error" in diagnostic or b"cuda out of memory" in diagnostic:
+                raise SpeechDeviceError("本机语音服务报告 GPU 错误") from None
+        raise
+    with stream as response:
         size = response.headers.get("Content-Length")
         if size and int(size) > limit:
             raise ValueError("生成的语音文件过大")

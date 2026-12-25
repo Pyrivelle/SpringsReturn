@@ -1,0 +1,20 @@
+{
+  "manifest_version": 1,
+  "id": "direct.chat",
+  "name": "角色卡直聊",
+  "version": "1.0.0",
+  "sdk_version": 1,
+  "entry": "plugin.py",
+  "requires": [],
+  "permissions": [
+    "behavior.register",
+    "tool.model",
+    "tool.call.memory_context"
+  ],
+  "components": [
+    {
+      "kind": "behavior",
+      "name": "direct"
+    }
+  ]
+}

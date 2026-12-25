@@ -1,0 +1,18 @@
+{
+  "manifest_version": 1,
+  "id": "example.ping",
+  "name": "离线连通检查",
+  "version": "1.0.0",
+  "sdk_version": 1,
+  "entry": "plugin.py",
+  "requires": [],
+  "permissions": [
+    "command.register"
+  ],
+  "components": [
+    {
+      "kind": "command",
+      "name": "ping"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "manifest_version": 1,
+  "id": "group.context",
+  "name": "群聊记忆与表情",
+  "version": "1.0.0",
+  "sdk_version": 1,
+  "entry": "plugin.py",
+  "requires": [],
+  "permissions": ["adapter.register"],
+  "components": [{"kind": "adapter", "name": "community"}]
+}

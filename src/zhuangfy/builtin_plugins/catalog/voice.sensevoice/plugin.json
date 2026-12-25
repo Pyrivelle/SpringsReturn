@@ -1,0 +1,18 @@
+{
+  "manifest_version": 1,
+  "id": "voice.sensevoice",
+  "name": "SenseVoice 语音输入",
+  "version": "1.0.0",
+  "sdk_version": 1,
+  "entry": "plugin.py",
+  "requires": [],
+  "permissions": [
+    "adapter.register"
+  ],
+  "components": [
+    {
+      "kind": "adapter",
+      "name": "listen"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "manifest_version": 1,
+  "id": "example.counter",
+  "name": "匿名消息计数",
+  "version": "1.0.0",
+  "sdk_version": 1,
+  "entry": "plugin.py",
+  "requires": [],
+  "permissions": [
+    "event.subscribe"
+  ],
+  "components": [
+    {
+      "kind": "event",
+      "name": "count"
+    }
+  ]
+}

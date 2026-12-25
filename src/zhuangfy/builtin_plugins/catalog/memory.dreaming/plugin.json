@@ -1,0 +1,14 @@
+{
+  "manifest_version": 1,
+  "id": "memory.dreaming",
+  "name": "主会话记忆",
+  "version": "1.0.0",
+  "sdk_version": 1,
+  "entry": "plugin.py",
+  "requires": [],
+  "permissions": ["tool.register", "task.spawn"],
+  "components": [
+    {"kind": "tool", "name": "memory_context"},
+    {"kind": "tool", "name": "memory_search"}
+  ]
+}

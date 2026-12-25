@@ -16,8 +16,10 @@ from pathlib import Path
 from typing import Callable
 
 from . import chatgpt_subscription as subscription
+from .usage import UsageCollector
+from .tools import ToolCall
 from .providers import (
-    ROOT, ENV_FILE, LlmSettings, ModelRequestError, chat, load_key,
+    ROOT, ENV_FILE, LlmSettings, ModelRequestError, chat, image_support, load_key,
 )
 from zhuangfy.observability.activity_log import log_event
 from zhuangfy.paths import Paths
@@ -39,12 +41,19 @@ class ModelCandidate:
     thinking: str = "auto"
     planner_format: str = "auto"  # auto/prompt/json_object/json_schema
     reasoning_effort: str = ""
+    image_input: bool | None = None
+
+    @property
+    def accepts_images(self) -> bool | None:
+        return image_support(self.provider, self.model, self.image_input)
 
     def validated(self) -> "ModelCandidate":
         if not IDENTIFIER.fullmatch(self.id):
             raise ValueError("模型候选 ID 必须是小写英文字母、数字或下划线")
         if type(self.enabled) is not bool:
             raise ValueError("模型候选的启用设置须为布尔值")
+        if self.image_input is not None and type(self.image_input) is not bool:
+            raise ValueError("图片输入设置无效")
         if self.planner_format not in {"auto", "prompt", "json_object", "json_schema"}:
             raise ValueError("Planner structured format invalid")
         if self.thinking not in {"auto", "enabled", "disabled"}:
@@ -120,6 +129,13 @@ class ModelRoutesFailed(RuntimeError):
         super().__init__(f"{STAGE_NAMES[stage]}阶段全部候选服务失败（{len(attempts)} 次尝试）。{summary}")
 
 
+class NoImageReply(ModelRoutesFailed):
+    """No native target was eligible. No image has been sent yet."""
+
+    def __init__(self):
+        super().__init__("reply", [("配置", "没有支持图片输入的回复模型")])
+
+
 def _read_policy(raw: object, stage: str) -> StagePolicy:
     if not isinstance(raw, dict):
         raise ValueError(f"{stage} 必须是对象")
@@ -136,15 +152,18 @@ def _read_policy(raw: object, stage: str) -> StagePolicy:
         candidates.append(ModelCandidate(
             item["id"], item["provider"], item["base_url"], item["model"],
             item.get("enabled", True), item.get("thinking", "auto"),
-            item.get("planner_format", "auto"), item.get("reasoning_effort", "")).validated())
+            item.get("planner_format", "auto"), item.get("reasoning_effort", ""),
+            item.get("image_input")).validated())
     fallback = getattr(ModelRoutes(), stage)
     kwargs = {field: raw.get(field, getattr(fallback, field))
               for field in ("retries", "retry_delay", "timeout", "total_timeout")}
     return StagePolicy(tuple(candidates), **kwargs).validated()
 
 
-def load_routes(path: Path = ROUTES_FILE) -> ModelRoutes:
-    """Missing file retains old one-model behavior; invalid file reports error."""
+def load_routes(path: Path = ROUTES_FILE, *, stages: tuple[str, ...] = STAGES) -> ModelRoutes:
+    """Validate only the requested routes. Existing callers still load all stages."""
+    if any(stage not in STAGES for stage in stages):
+        raise ValueError("未知模型阶段")
     path = Paths.current().settings_source(path)
     if not path.is_file():
         return ModelRoutes()
@@ -152,7 +171,7 @@ def load_routes(path: Path = ROUTES_FILE) -> ModelRoutes:
     if not isinstance(data, dict) or data.get("version") != 1:
         raise ValueError("模型路由配置版本错误")
     return ModelRoutes(**{stage: _read_policy(data.get(stage, {}), stage)
-                          for stage in STAGES}).validated()
+                          for stage in stages}).validated()
 
 
 def save_routes(config: ModelRoutes, path: Path = ROUTES_FILE) -> None:
@@ -164,7 +183,8 @@ def save_routes(config: ModelRoutes, path: Path = ROUTES_FILE) -> None:
             "candidates": [dict(id=item.id, provider=item.provider, base_url=item.base_url,
                                 model=item.model, enabled=item.enabled, thinking=item.thinking,
                                 planner_format=item.planner_format,
-                                **({"reasoning_effort": item.reasoning_effort} if item.reasoning_effort else {}))
+                                **({"reasoning_effort": item.reasoning_effort} if item.reasoning_effort else {}),
+                                **({"image_input": item.image_input} if item.image_input is not None else {}))
                            for item in policy.candidates],
             "retries": policy.retries,
             "retry_delay": policy.retry_delay,
@@ -214,7 +234,7 @@ def load_route_key(route_id: str, provider: str, base_url: str) -> str:
     try:
         from .model_registry import REGISTRY_FILE, load_provider_key, load_registry
         if Paths.current().settings_source(REGISTRY_FILE).is_file():
-            registry = load_registry()
+            registry = load_registry(active_only=True)
             model = next((item for item in registry.models if item.id == route_id), None)
             connection = next((item for item in registry.providers
                                if model is not None and item.id == model.provider_id), None)
@@ -257,10 +277,11 @@ def _reason(error: Exception) -> str:
     if isinstance(status, int):
         return f"HTTP {status}"
     kind = getattr(error, "kind", "")
+    phase = getattr(error, "phase", "")
     if kind == "timeout":
-        return "超时"
+        return phase + "超时"
     if kind == "network":
-        return "网络错误"
+        return "网络错误" + (f"（{phase}）" if phase else "")
     if kind == "empty":
         return "空回复"
     if kind == "protocol":
@@ -300,6 +321,8 @@ def invoke_stage(
     emotion_context: str = "",
     context_notes: str = "",
     group_context: str = "",
+    group_position: int = 0,
+    public_discussion: bool = False,
     skill_context: str = "",
     tool_context: str = "",
     visual_context: str = "",
@@ -310,26 +333,45 @@ def invoke_stage(
     image_data_url: str | None = None,
     planner_schema: dict | None = None,
     desktop_reply: bool = False,
-) -> str:
+    history_turns: int = 6,
+    usage: UsageCollector | None = None,
+    tools=(),
+    web=None,
+) -> str | ToolCall:
     """Try the stage's ordered endpoints. Only retries generation, never delivery.
 
-    All fallback candidates receive the SAME prompt/history. If every service
+    Fallback candidates receive the same prompt/history except for optional
+    bystander messages, which are first-candidate only. If every service
     fails, raise ModelRoutesFailed; callers decide whether to show an error or
     (for Planner only) proceed with a default plan.
     """
+    if tools and stage != "reply":
+        raise ValueError("工具仅供对话使用")
+    if web is not None and (stage != "reply" or public_discussion or group_context or group_position):
+        raise ValueError("此请求不允许联网搜索")
     if planner_schema is not None and (stage != "planner" or not isinstance(planner_schema, dict)):
         raise ValueError("Structured schema only allowed for Planner")
     if stage not in STAGES:
         raise ValueError("未知模型阶段")
-    if (stage == "vision") != (image_data_url is not None):
-        raise ValueError("识图阶段必须携带图片，其他阶段不能携带图片")
+    if stage == "vision" and image_data_url is None:
+        raise ValueError("识图阶段必须携带图片")
+    if stage == "planner" and image_data_url is not None:
+        raise ValueError("思考阶段不能携带图片")
     config = routes if routes is not None else load_routes()
     policy = config.for_stage(stage).validated()
-    if desktop_reply and stage == "reply" and not any(
-        item.enabled and item.provider == subscription.PROVIDER for item in policy.candidates
-    ):
+    if public_discussion and (stage != "reply" or desktop_reply or history or tools or memories
+                              or context_notes or emotion_context or group_context or group_position
+                              or policy.retries or sum(c.enabled for c in policy.candidates) > 1):
+        raise ValueError("群聊讨论仅允许使用首选模型及本群资料")
+    if group_position and (stage != "reply" or desktop_reply or history or tools or memories
+                           or image_data_url or sum(c.enabled for c in policy.candidates) > 1):
+        raise ValueError("群聊观察只允许单独调用首选回复模型")
+    # A saved task assignment takes priority over the older desktop-only preference.
+    if desktop_reply and stage == "reply" and not policy.candidates:
         enabled, model, reasoning_effort = subscription.desktop_selection()
         if enabled and model:
+            if image_data_url is not None and not image_support(subscription.PROVIDER, model):
+                raise NoImageReply()
             selected = replace(settings, provider=subscription.PROVIDER,
                                base_url=subscription.BASE_URL, model=model,
                                system_prompt=system_prompt if system_prompt is not None else settings.system_prompt)
@@ -337,7 +379,10 @@ def invoke_stage(
                         emotion_context=emotion_context, context_notes=context_notes,
                         group_context=group_context, skill_context=skill_context,
                         tool_context=tool_context, visual_context=visual_context, stage="回复",
-                        reasoning_effort=reasoning_effort)
+                        reasoning_effort=reasoning_effort, usage=usage, image_data_url=image_data_url,
+                        **({"tools": tools} if tools else {}),
+                        **({"web": web} if web is not None else {}),
+                        **({"history_turns": history_turns} if history_turns != 6 else {}))
     candidates = [item for item in policy.candidates if item.enabled]
     if not candidates:
         if policy.candidates:
@@ -348,6 +393,19 @@ def invoke_stage(
         candidates = [ModelCandidate(
             f"{stage}_legacy", settings.provider, settings.base_url,
             legacy_model or settings.model)]
+    first_candidate = candidates[0]
+    if image_data_url is not None:
+        if stage == "reply":
+            # Filter before loading credentials. The next text turn still
+            # starts with the first candidate in the original policy.
+            candidates = [c for c in candidates if c.accepts_images is True]
+            if not candidates:
+                raise NoImageReply()
+        else:
+            # An explicit independent assignment opts in unknown compatible APIs.
+            candidates = [c for c in candidates if c.accepts_images is not False]
+            if not candidates:
+                raise ModelRoutesFailed("vision", [("配置", "已分配的识图模型仅支持文字")])
     deadline = time.monotonic() + policy.total_timeout
     failures: list[tuple[str, str]] = []
     label = STAGE_NAMES[stage]
@@ -356,7 +414,8 @@ def invoke_stage(
             settings, provider=item.provider, base_url=item.base_url,
             model=item.model, system_prompt=system_prompt if system_prompt is not None else settings.system_prompt,
         ).validated()
-        key = legacy_key if item.id.endswith("_legacy") else load_route_key(item.id, item.provider, item.base_url)
+        key = (load_route_key(item.id, item.provider, item.base_url)
+               if policy.candidates else legacy_key)
         for attempt in range(policy.retries + 1):
             remaining = deadline - time.monotonic()
             if remaining < 1:
@@ -373,9 +432,15 @@ def invoke_stage(
                 result = chat(
                     selected_settings, key, history, user_text, memories=memories,
                     emotion_context=emotion_context, context_notes=context_notes,
-                    group_context=group_context, skill_context=skill_context,
+                    # Do not forward bystanders' messages to a fallback account.
+                    group_context=group_context if item is first_candidate else "", skill_context=skill_context,
+                    **({"group_position": group_position} if group_position else {}),
+                    **({"public_discussion": True} if public_discussion else {}),
                     tool_context=tool_context,
-                    timeout=timeout, stage=label,
+                    timeout=timeout, stage=label, usage=usage,
+                    **({"tools": tools} if tools else {}),
+                    **({"web": web} if web is not None and item.provider in ("openai", subscription.PROVIDER) else {}),
+                    **({"history_turns": history_turns} if history_turns != 6 else {}),
                     **({"reasoning_effort": item.reasoning_effort} if item.reasoning_effort else {}),
                     **({"thinking": item.thinking} if item.thinking != "auto" else {}),
                     **({"force_json": True} if stage == "planner"
@@ -421,7 +486,7 @@ def invoke_stage(
                                 "action=reply 时 wait_seconds 必须为 0。",
                                 emotion_context=emotion_context,
                                 context_notes=context_notes,
-                                timeout=min(float(policy.timeout), remaining), stage=label,
+                                timeout=min(float(policy.timeout), remaining), stage=label, usage=usage,
                                 force_json=selected_settings.provider in {"siliconflow", subscription.PROVIDER}
                                 and item.planner_format != "prompt",
                                 **({"reasoning_effort": item.reasoning_effort} if item.reasoning_effort else {}),
@@ -454,6 +519,10 @@ def invoke_stage(
                 failures.append((item.id, reason))
                 log_event("模型路由", "失败",
                           f"{trace_id} · {label} · {item.id} · {reason} · 第 {attempt+1} 次")
+                if web is not None and web.started:
+                    web.issue = "incomplete"
+                    # No retry or second account after seeing a hosted tool run.
+                    raise ModelRoutesFailed(stage, failures) from None
                 if not _retryable(error) or attempt >= policy.retries:
                     break
                 remaining = deadline - time.monotonic()

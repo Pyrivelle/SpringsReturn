@@ -35,7 +35,7 @@ class ModelProbeTests(unittest.TestCase):
         request.assert_not_called()
 
     def test_error_messages_are_actionable(self):
-        self.assertIn("编辑厂商", describe_probe_error(
+        self.assertIn("编辑连接", describe_probe_error(
             ModelRequestError("hidden", kind="http", status=401)))
         self.assertIn("模型 ID", describe_probe_error(
             ModelRequestError("hidden", kind="http", status=404)))

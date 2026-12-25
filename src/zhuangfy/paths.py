@@ -1,9 +1,4 @@
-"""Central path definitions, preserving existing local data until migration.
-
-The legacy SenseVoice directory stays the default runtime location while it
-exists. A caller can opt into a separate data directory explicitly. No files
-are copied or silently relocated by this module.
-"""
+"""Source and installed paths. Local settings override explicit read-only links."""
 
 from __future__ import annotations
 
@@ -21,7 +16,7 @@ _RESOURCE_KEYS = frozenset({
 })
 _READ_THROUGH = frozenset({
     "gpt_sovits_settings.json", "qq_settings.json", "llm_settings.json",
-    "model_routes.json", "model_registry.json", "cognition_settings.json",
+    "model_routes.json", "model_registry.json", "dashboard_settings.json", "settings.json",
 })
 
 
@@ -42,10 +37,6 @@ class Paths:
             # Installed core wheels have no desktop checkout or writable site-packages.
             root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share") / "SpringsReturn"
         return cls(root, os.environ)
-
-    @property
-    def legacy_root(self) -> Path:
-        return self.project_root / "SenseVoice"
 
     def linked_directory(self, key: str) -> Path | None:
         """Explicit, checkout-local links. Installed cores never discover them."""
@@ -77,8 +68,8 @@ class Paths:
 
     @property
     def linked_settings(self) -> Path | None:
-        # A new/relocated profile must not inherit another profile's identity.
-        if self.environment.get("ZHUANGFY_DATA_DIR", "").strip() or self.storage_root:
+        # An explicit --data-dir is a new identity. Moving the same profile keeps its links.
+        if self.environment.get("ZHUANGFY_DATA_DIR", "").strip():
             return None
         return self.linked_directory("settings")
 
@@ -104,18 +95,12 @@ class Paths:
         return previous / ".env.local"
 
     @property
-    def skills_root(self) -> Path:
-        # Never load code from the writable user data directory.
-        packaged = self.project_root / "plugins" / "skills"
-        return packaged if packaged.exists() else self.legacy_root / "skills"
-
-    @property
     def storage_root(self) -> Path | None:
         setting = self.project_root / "storage_location.json"
         if not setting.is_file():
             return None
         value = json.loads(setting.read_text(encoding="utf-8"))
-        if value.get("version") != 1 or not isinstance(value.get("path"), str):
+        if not isinstance(value, dict) or value.get("version") not in (1, 2) or not isinstance(value.get("path"), str):
             raise ValueError("Invalid storage location setting")
         location = Path(value["path"]).expanduser()
         if not location.is_absolute():
@@ -132,30 +117,30 @@ class Paths:
         override = self.environment.get("ZHUANGFY_DATA_DIR", "").strip()
         if override:
             return Path(override).expanduser().resolve()
-        storage = self.storage_root
-        if storage:
-            return storage / "legacy"
-        if self.legacy_root.is_dir():
-            return self.legacy_root
-        return self.project_root / "data"
+        return self.project_data_root
 
     @property
     def resources_root(self) -> Path:
         local = self.project_root / "resources"
+        if local.exists():
+            return local
+        # pip --target installs data-files next to the package, outside sys.prefix.
+        if self.source_root() is None:
+            adjacent = Path(__file__).resolve().parents[1] / "share" / "springsreturn" / "resources"
+            if adjacent.is_dir():
+                return adjacent
         installed = Path(sys.prefix) / "share" / "springsreturn" / "resources"
-        if not local.exists() and installed.is_dir():
+        if installed.is_dir():
             return installed
         return local
 
     @property
     def persona_root(self) -> Path:
-        modern = self.resources_root / "personas"
-        return modern if modern.is_dir() else self.legacy_root / "persona_packs"
+        return self.resources_root / "personas"
 
     @property
     def images_root(self) -> Path:
-        modern = self.resources_root / "images"
-        return modern if modern.is_dir() else self.legacy_root / "assets"
+        return self.resources_root / "images"
 
     @property
     def models_root(self) -> Path:
@@ -169,14 +154,6 @@ class Paths:
     def character_skill_root(self) -> Path:
         return self._resource("character_skill", "ZHUANGFY_CHARACTER_SKILL_DIR",
                               self.project_root.parent / "zhuang-fangyi-skill")
-
-    @property
-    def conversation_root(self) -> Path:
-        return self.data_root / "conversation_data"
-
-    @property
-    def memory_root(self) -> Path:
-        return self.data_root / "memory_data"
 
     def config_file(self, filename: str) -> Path:
         if Path(filename).name != filename:

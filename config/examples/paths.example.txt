@@ -1,7 +1,29 @@
-# Optional environment overrides, higher priority than config/local_paths.json.
-# ZHUANGFY_MODELS_DIR=D:\Resources\SenseVoice\models
-# ZHUANGFY_SAMPLES_DIR=D:\Resources\SenseVoice\samples
-# ZHUANGFY_GPT_SOVITS_DIR=D:\Engines\GPT-SoVITS
-# ZHUANGFY_SNOWLUMA_DIR=D:\Engines\SnowLuma
-# ZHUANGFY_VOICE_TRAINING_DIR=D:\Resources\voice
-# ZHUANGFY_CHARACTER_SKILL_DIR=D:\Resources\zhuang-fangyi-skill
+本文件是说明。源码版可以在 config/local_paths.json 写入版本 1 的 JSON 对象。
+只保留需要的字段，用本机已有的绝对目录替换对应示意值。不要把凭据或账号填入这里。
+
+{
+  "version": 1,
+  "models": "D:/Resources/SenseVoice/models",
+  "samples": "D:/Resources/SenseVoice/samples",
+  "character_skill": "D:/Resources/zhuang-fangyi-skill",
+  "gpt_sovits": "D:/Engines/GPT-SoVITS",
+  "voice_training": "D:/Resources/voice",
+  "snowluma": "D:/Engines/SnowLuma",
+  "settings": "D:/Profiles/previous"
+}
+
+models 下需要 model.int8.onnx、tokens.txt，持续监听还需 silero_vad.onnx。
+character_skill 下需要 SKILL.md 和 references/knowledge 目录。
+snowluma 可指向安装目录或包含版本子目录的上级目录。
+settings 指向本人授权复用的既有配置目录。缺少本地配置时才读取。旧桥接和新桥接共用单实例锁。
+安装版使用环境变量或默认位置。资源环境变量优先于源码版路径文件。
+
+ZHUANGFY_MODELS_DIR
+ZHUANGFY_SAMPLES_DIR
+ZHUANGFY_GPT_SOVITS_DIR
+ZHUANGFY_SNOWLUMA_DIR
+ZHUANGFY_VOICE_TRAINING_DIR
+ZHUANGFY_CHARACTER_SKILL_DIR
+
+ZHUANGFY_DATA_DIR 与启动参数 --data-dir 用于另开独立资料目录。
+指定后不沿用 settings 指向的原账号、绑定、订阅或聊天记录。

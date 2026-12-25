@@ -1,0 +1,18 @@
+{
+  "plugins": {
+    "example.ping": {
+      "enabled": true,
+      "trusted_source": "builtin",
+      "grants": [
+        "command.register"
+      ]
+    },
+    "example.counter": {
+      "enabled": true,
+      "trusted_source": "builtin",
+      "grants": [
+        "event.subscribe"
+      ]
+    }
+  }
+}

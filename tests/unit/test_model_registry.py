@@ -65,24 +65,19 @@ class ModelRegistryTests(unittest.TestCase):
                                             "http://127.0.0.1:11435/v1"), "")
             self.assertNotIn("test-secret", catalog.read_text(encoding="utf-8"))
 
-    def test_memory_assignment_keeps_identity_and_consent_settings(self):
+    def test_model_save_never_reconfigures_external_memory(self):
         runtime_file = self.root / "memory_runtime.json"
         runtime_file.write_text(json.dumps({"enabled": True, "model": "old",
                                             "desktop_user_id": "owner-stable",
                                             "qq_enabled": True}), encoding="utf-8")
         value = ModelRegistry(self.registry.providers, self.registry.models,
                               self.registry.planner, self.registry.reply, memory="local_chat")
-        with patch.object(registry_module, "MEMORY_RUNTIME_FILE", runtime_file), \
-             patch.object(registry_module, "REGISTRY_FILE", self.root / "registry.json"), \
+        before = runtime_file.read_bytes()
+        with patch.object(registry_module, "REGISTRY_FILE", self.root / "registry.json"), \
              patch.object(registry_module, "load_routes", return_value=ModelRoutes()), \
              patch.object(registry_module, "save_routes") as save_routes:
             save_assignments(value)
-        saved = json.loads(runtime_file.read_text(encoding="utf-8"))
-        self.assertEqual(saved["model"], "qwen-local")
-        self.assertEqual(saved["profile_id"], "local_chat")
-        self.assertEqual(saved["desktop_user_id"], "owner-stable")
-        self.assertTrue(saved["qq_enabled"])
-        self.assertNotIn("api_key", saved)
+        self.assertEqual(runtime_file.read_bytes(), before)
         self.assertEqual(load_registry(self.root / "registry.json"), value)
         self.assertEqual(save_routes.call_args.args[0].reply.candidates[0].id, "local_chat")
 

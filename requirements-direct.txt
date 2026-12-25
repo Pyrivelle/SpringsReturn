@@ -1,0 +1,8 @@
+# Windows desktop, OneBot, local audio and the existing model providers.
+PySide6==6.11.2
+numpy==2.2.6
+sounddevice==0.5.6
+sherpa-onnx==1.13.7
+websockets==17.2
+PyJWT[crypto]==2.15.1
+httpcore==1.0.9

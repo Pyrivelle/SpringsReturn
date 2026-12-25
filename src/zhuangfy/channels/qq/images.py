@@ -16,10 +16,11 @@ MAX_IMAGE_PIXELS = 25_000_000
 MAX_MODEL_BYTES = 2_500_000
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class ImageReference:
     file: str
     url: str = ""
+    sticker: bool = False
 
 
 def _allowed_url(url: str) -> bool:
@@ -53,7 +54,9 @@ def _download(url: str) -> bytes:
     return data
 
 
-def _encode_jpeg(raw: bytes) -> bytes:
+def encode_jpeg(raw: bytes) -> bytes:
+    if not raw or len(raw) > MAX_DOWNLOAD_BYTES:
+        raise ValueError("图片为空或超过 12 MB")
     source = QBuffer()
     source.setData(raw)
     source.open(QIODevice.OpenModeFlag.ReadOnly)
@@ -83,6 +86,13 @@ def _encode_jpeg(raw: bytes) -> bytes:
     return result
 
 
+_encode_jpeg = encode_jpeg  # old entry point
+
+
+def image_jpeg(url: str) -> bytes:
+    return encode_jpeg(_download(url))
+
+
 def image_data_url(url: str) -> str:
-    jpeg = _encode_jpeg(_download(url))
+    jpeg = image_jpeg(url)
     return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")

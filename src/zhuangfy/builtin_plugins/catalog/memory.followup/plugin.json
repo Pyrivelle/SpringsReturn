@@ -1,0 +1,11 @@
+{
+  "manifest_version": 1,
+  "id": "memory.followup",
+  "name": "未完事项跟进",
+  "version": "1.0.0",
+  "sdk_version": 1,
+  "entry": "plugin.py",
+  "requires": [],
+  "permissions": ["adapter.register"],
+  "components": [{"kind": "adapter", "name": "followup"}]
+}

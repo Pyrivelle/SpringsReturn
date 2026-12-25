@@ -6,7 +6,7 @@
 
 - 先确认当前目录、分支、`git status --short` 和子模块状态。主目录（main）与 PR #54 Hybrid 实验目录是不同检出，不要把一方未提交改动当成另一方已合并功能。
 - 保护现有未提交改动、本地配置、数据库、模型权重和音频。未经用户要求，不重置、清理、提交、推送、合并或切换正在运行的 QQ 引擎。功能修改要做针对性测试，报告具体通过项和未验证项。
-- Python 包代码以 `src/zhuangfy/` 为目标；`SenseVoice/` 仍包含实际运行的 Qt 桌面、聊天和 QQ 桥接代码，不应误作可删除的旧样例。用 `zhuangfy.paths.Paths` 解析路径，保留旧数据兼容，不默默迁移。
+- Python 包代码位于 `src/zhuangfy/`。当前桌面入口在 `desktop/`，QQ 在 `channels/qq/`，语音在 `speech/`。旧版 `SenseVoice/` 已随原控制台单独保留，仍须保护其可运行版本与用户资料。用 `zhuangfy.paths.Paths` 解析路径，保留旧数据兼容，不默默迁移。
 - SnowLuma、GPT-SoVITS 是独立进程和独立安装；PR #54 的 `third_party/MaiBot` 是固定提交的 Git 子模块。改上游依赖/许可前先核对来源，不把这些程序或角色音频、权重复制进本仓库。根目录 GPL-3.0 只覆盖有权授权的部分，详见 `docs/development/third-party.md`。
 
 ## 身份、记忆和行为边界

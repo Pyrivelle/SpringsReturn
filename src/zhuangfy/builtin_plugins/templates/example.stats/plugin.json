@@ -1,0 +1,11 @@
+{
+  "manifest_version": 1,
+  "id": "example.stats",
+  "name": "文字统计示例",
+  "version": "1.0.0",
+  "sdk_version": 1,
+  "entry": "plugin.py",
+  "requires": [],
+  "permissions": ["tool.register"],
+  "components": [{"kind": "tool", "name": "text_stats"}]
+}

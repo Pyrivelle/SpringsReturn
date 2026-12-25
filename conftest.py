@@ -12,11 +12,11 @@ def pytest_configure(config):
     tmp = tempfile.TemporaryDirectory(prefix="springsreturn-tests-", ignore_cleanup_errors=True)
     config.add_cleanup(tmp.cleanup)
     root = Path(tmp.name)
-    for folder in ("legacy", "data"):
-        (root / folder).mkdir()
+    (root / "data").mkdir()
     env = pytest.MonkeyPatch()
     config.add_cleanup(env.undo)
-    env.setenv("ZHUANGFY_DATA_DIR", str(root / "legacy"))
+    env.setenv("ZHUANGFY_DATA_DIR", str(root / "data"))
+    env.setenv("LOCALAPPDATA", str(root / "local"))
     env.setenv("ZHUANGFY_TEST_ISOLATION", "1")
     env.setenv("QT_QPA_PLATFORM", "offscreen")
     for name in ("ZHUANGFY_MEMORY_DESKTOP", "ZHUANGFY_MEMORY_QQ", "ZHUANGFY_MEMORY_ADMIN_UI",

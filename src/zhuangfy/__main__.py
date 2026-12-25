@@ -1,90 +1,68 @@
-"""SpringsReturn application launcher. Only the desktop command imports Qt."""
+"""One desktop entry point. Headless commands never import Qt."""
 from __future__ import annotations
 
-import argparse
 import asyncio
+from pathlib import Path
 import sys
+import tempfile
 
-from . import __version__
-
-
-async def check():
-    from types import SimpleNamespace
-    from .agent_v2.planner import PlanDecision
-    from .application.session import TextSession
-    from .application.delivery import DeliveryReceipt
-
-    def plan(*args, **kw):
-        if kw["tool_feedback"]:
-            return PlanDecision()
-        return PlanDecision(action="tool", tool_name="calculator.evaluate",
-                            tool_arguments={"expression": "2+2"})
-
-    def generate(stage, *args, **kw):
-        if stage != "reply" or "计算结果：4" not in kw["tool_context"]:
-            raise RuntimeError("Missing calculator receipt")
-        return "4"
-
-    session = TextSession(SimpleNamespace(system_prompt="Local offline test"), "", planner=plan, invoke=generate)
-    draft = await session.prepare("2+2")
-    receipt = DeliveryReceipt(draft.turn_id, session.session_id, 1, 1, "accepted")
-    if draft.text != "4" or not session.finish(receipt) or session.finish(receipt):
-        raise RuntimeError("Unexpected delivery state")
-    print(f"SpringsReturn {__version__} | offline check passed: plan -> tool -> reply -> receipt")
-    return 0
+from . import APP_NAME, __version__
 
 
-async def chat():
-    from .agent_v2.planner import plan_turn_v3
-    from .application.session import TextSession
-    from .application.delivery import DeliveryReceipt
-    from .llm.providers import load_settings, load_key
-    from .llm.routes import can_attempt_stage, invoke_stage
-    settings = load_settings()
-    key = load_key(settings.provider)
-    if not can_attempt_stage("reply", settings, key):
-        print("尚未配置可用的回复模型。请先在模型管理中配置。", file=sys.stderr)
-        return 2
-    session = TextSession(settings, key, planner=plan_turn_v3, invoke=invoke_stage)
-    print("临时文字会话，使用已配置的模型。输入 /quit 退出。")
-    while True:
+async def terminal(check_only: bool) -> int:
+    from .application.direct import DirectRuntime
+    from .core.transcript import Transcript
+    from .persona.packs import ZHUANG_FANGYI_V1
+    from .sdk import Status
+
+    with tempfile.TemporaryDirectory(prefix="springsreturn-cli-") as folder:
+        store = Transcript(Path(folder) / "session.sqlite3")
+        from .application.adapters import OPTIONAL
+        store.save_options(disabled_adapters=list(OPTIONAL))
+        runtime = DirectRuntime(store)
+        await runtime.start()
         try:
-            message = input("> ").strip()
-        except EOFError:
-            return 0
-        if message == "/quit":
-            return 0
-        if not message:
-            continue
-        try:
-            draft = await session.prepare(message)
-        except Exception as exc:
-            print(f"生成失败（{type(exc).__name__}）", file=sys.stderr)
-            continue
-        print(draft.text, flush=True)
-        session.finish(DeliveryReceipt(draft.turn_id, session.session_id, 1, 1, "accepted"))
+            if check_only:
+                if runtime.available != {"direct.chat"} or not ZHUANG_FANGYI_V1.prompt().strip():
+                    return 1
+                print(f"{APP_NAME} {__version__} | offline check passed: host, direct.chat, character card")
+                return 0
+
+            async def show(draft):
+                print(draft.answer, flush=True)
+                return True
+
+            print("临时文字会话，输入 /quit 退出。")
+            while True:
+                try:
+                    text = (await asyncio.to_thread(input, "> ")).strip()
+                except EOFError:
+                    return 0
+                if text == "/quit":
+                    return 0
+                if text and await runtime.desktop(runtime.primary, text, show) != Status.HANDLED:
+                    print("回复失败，请检查模型配置。", file=sys.stderr)
+        finally:
+            await runtime.close()
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="springsreturn")
-    parser.add_argument("--version", action="version", version=f"SpringsReturn {__version__}")
-    parser.add_argument("mode", choices=("desktop", "check", "chat"), nargs="?", default="desktop")
-    for flag in ("--arm-demo", "--start-services", "--start-tts"):
-        parser.add_argument(flag, action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    if args.mode == "desktop":
-        from .paths import Paths
-        if Paths.source_root() is None or not (Paths.current().legacy_root / "dashboard.py").is_file():
-            print("This installation contains the SpringsReturn core. Use 'springsreturn chat' "
-                  "or 'springsreturn check'. Desktop mode requires the desktop checkout.",
-                  file=sys.stderr)
+    args = sys.argv[1:]
+    if args[:1] in (["host"], ["plugins"]):
+        from .host_cli import main as host_main
+        return host_main(args)
+    if args == ["--version"]:
+        print(f"{APP_NAME} {__version__}")
+        return 0
+    if args[:1] in (["check"], ["chat"]):
+        if len(args) != 1:
             return 2
-        from .bootstrap import main as desktop
-        return desktop()
-    try:
-        return asyncio.run(check() if args.mode == "check" else chat())
-    except KeyboardInterrupt:
-        return 130
+        try:
+            return asyncio.run(terminal(args[0] == "check"))
+        except KeyboardInterrupt:
+            return 130
+    from .desktop import main as desktop
+    return desktop(args[1:] if args[:1] in (["desktop"], ["direct"]) else args)
 
 
 if __name__ == "__main__":

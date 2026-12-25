@@ -8,6 +8,7 @@ version = "0.5.0"
 description = "SpringsReturn conversation runtime and desktop host"
 readme = "README.md"
 requires-python = ">=3.12"
+dependencies = ["httpcore==1.0.9"]
 dynamic = ["optional-dependencies"]
 
 [project.scripts]
@@ -15,21 +16,31 @@ springsreturn = "zhuangfy.__main__:main"
 zhuangfy = "zhuangfy.__main__:main"
 
 [tool.setuptools.dynamic.optional-dependencies]
-memory-vector = {file = ["requirements-vector.txt"]}
-desktop = {file = ["SenseVoice/requirements.txt", "packages/memory-service/dependency.txt"]}
+desktop = {file = ["requirements-direct.txt"]}
+direct = {file = ["requirements-direct.txt"]}
+memory = {file = ["requirements-memory.txt"]}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+namespaces = false
 
 [tool.setuptools.package-data]
 zhuangfy = ["py.typed"]
+"zhuangfy.builtin_plugins" = [
+    "profiles/*.json", "catalog/*/plugin.json", "catalog/*/plugin.py",
+    "templates/*/plugin.json", "templates/*/plugin.py",
+]
 
 [tool.setuptools.data-files]
+"share/springsreturn/third_party/licenses" = [
+    "third_party/licenses/Sakura-LICENSE.txt",
+    "third_party/licenses/Zhuang-Fangyi-Skill-LICENSE.txt",
+]
+"share/springsreturn/resources/images" = ["resources/images/zhuangfy.png"]
 "share/springsreturn/resources/personas/zhuang_fangyi_v1" = [
     "resources/personas/zhuang_fangyi_v1/prompt.md",
-    "resources/personas/zhuang_fangyi_v1/knowledge_v1.json",
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "SenseVoice", "packages/memory-service/tests"]
-pythonpath = ["src", "SenseVoice"]
+testpaths = ["tests"]
+pythonpath = ["src"]

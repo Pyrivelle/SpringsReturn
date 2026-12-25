@@ -1,0 +1,18 @@
+{
+  "manifest_version": 1,
+  "id": "voice.tts",
+  "name": "语音输出",
+  "version": "1.0.0",
+  "sdk_version": 1,
+  "entry": "plugin.py",
+  "requires": [],
+  "permissions": [
+    "adapter.register"
+  ],
+  "components": [
+    {
+      "kind": "adapter",
+      "name": "speak"
+    }
+  ]
+}

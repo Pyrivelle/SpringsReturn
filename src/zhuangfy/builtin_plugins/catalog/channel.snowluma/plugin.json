@@ -1,0 +1,18 @@
+{
+  "manifest_version": 1,
+  "id": "channel.snowluma",
+  "name": "SnowLuma 连接",
+  "version": "1.0.0",
+  "sdk_version": 1,
+  "entry": "plugin.py",
+  "requires": [],
+  "permissions": [
+    "adapter.register"
+  ],
+  "components": [
+    {
+      "kind": "adapter",
+      "name": "onebot"
+    }
+  ]
+}

@@ -1,126 +1,46 @@
-"""Current-process console events and a separate durable chat timeline.
-
-Managed child processes can forward events over a local UDP socket.
-The console begins empty each launch; only bounded conversation events are
-stored locally so the chat stream can survive a dashboard restart.
-"""
-
+"""Process-local diagnostics only. Conversation text belongs to Transcript."""
 from __future__ import annotations
 
-import json
-import os
-import re
-import sqlite3
-import socket
-import sys
-import threading
 from collections import deque
-from contextvars import ContextVar
 from datetime import datetime
+import re
+import threading
 
-from .chat_journal import ChatJournal, is_chat_event
-
-
-_LOCK = threading.Lock()
-_TEST_PROCESS = (os.environ.get("ZHUANGFY_TEST_ISOLATION") == "1"
-                 or "unittest.__main__" in sys.modules
-                 or "pytest" in sys.modules
-                 or os.path.basename(sys.argv[0]).startswith("test_"))
-_EVENTS: deque[dict] = deque(maxlen=2000)
+_EVENTS: deque[dict] = deque(maxlen=800)
 _REVISION = 0
-try:
-    _CHAT_JOURNAL = (ChatJournal() if not _TEST_PROCESS and
-                     not os.environ.get("ZHUANGFY_EVENT_PORT") else None)
-    _CHAT_EVENTS: deque[dict] = deque(
-        _CHAT_JOURNAL.recent() if _CHAT_JOURNAL is not None else [], maxlen=5000)
-except (OSError, sqlite3.Error):
-    _CHAT_JOURNAL = None
-    _CHAT_EVENTS = deque(maxlen=5000)
-_CHAT_REVISION = len(_CHAT_EVENTS)
-_CURRENT_TURN: ContextVar[tuple[str, str]] = ContextVar("zhuangfy_current_turn", default=("", ""))
+_LOCK = threading.Lock()
 _SECRET = re.compile(
     r"(?i)(Bearer\s+)[^\s]+|(sk-[A-Za-z0-9_-]{8,})|"
-    r"((?:[A-Z_]*API_KEY|ACCESS_TOKEN|PASSWORD|密码|密钥)\s*[:=]\s*)[^\s,，;；]+"
+    r"((?:[A-Z_]*API_KEY|ACCESS_TOKEN|TOKEN|PASSWORD|密码|密钥)\s*[:=]\s*)[^\s,，;；]+"
 )
 
 
 def redact(value: object) -> str:
-    text = str(value)
-    return _SECRET.sub(lambda match: (match.group(1) or match.group(3) or "") + "[已隐藏]", text)
+    return _SECRET.sub(lambda m: (m[1] or m[3] or "") + "[已隐藏]", str(value))
 
 
-def _append(entry: dict) -> None:
-    global _REVISION, _CHAT_REVISION
+def log_event(source: str, phase: str, detail: object = "", *, failed_turn: str = "", **_ignored) -> None:
+    global _REVISION
+    if phase in {"系统提示词", "输入原句", "推理内容", "规划结果"}:
+        return
+    entry = dict(time=datetime.now().strftime("%H:%M:%S.%f")[:-3],
+                 source=redact(source)[:40], phase=redact(phase)[:40],
+                 detail=" ".join(redact(detail).split())[:240])
+    if failed_turn:
+        entry["failed_turn"] = failed_turn
     with _LOCK:
-        _EVENTS.append(entry)
         _REVISION += 1
-        if is_chat_event(entry):
-            _CHAT_EVENTS.append(entry)
-            _CHAT_REVISION += 1
-            if _CHAT_JOURNAL is not None:
-                try:
-                    _CHAT_JOURNAL.append(entry)
-                except (OSError, sqlite3.Error):
-                    pass
+        _EVENTS.append(entry)
 
 
-def set_current_turn(turn_id: str, channel: str) -> None:
-    """Associate subsequent events in this thread/async task with a chat turn."""
-    _CURRENT_TURN.set((turn_id, channel))
+def reply_failure(turn: str) -> str:
+    """A safe failure summary for this run only, never added to model history."""
+    with _LOCK:
+        return next((event["detail"] for event in reversed(_EVENTS)
+                     if event.get("failed_turn") == turn and event["phase"] in {"图片回复失败", "文字回复失败"}), "")
 
 
-def current_turn_context() -> tuple[str, str]:
-    """Return the conversation turn attached to this model call, if any."""
-    return _CURRENT_TURN.get()
-
-
-def log_event(source: str, phase: str, detail: object = "", *,
-              turn_id: str = "", channel: str = "") -> None:
-    """Record a visible event without interrupting a conversation on failure."""
-    current_turn, current_channel = _CURRENT_TURN.get()
-    entry = {
-        "time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
-        "pid": os.getpid(),
-        "source": redact(source)[:80],
-        "phase": redact(phase)[:80],
-        "detail": redact(detail)[:4000],
-        "turn_id": (turn_id or current_turn)[:64],
-        "channel": (channel or current_channel)[:32],
-    }
-    _append(entry)
-    port = os.environ.get("ZHUANGFY_EVENT_PORT", "")
-    token = os.environ.get("ZHUANGFY_EVENT_TOKEN", "")
-    if not _TEST_PROCESS and port.isdecimal() and token:
-        try:
-            packet = json.dumps({"token": token, "event": entry}, ensure_ascii=False).encode("utf-8")
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-                sender.sendto(packet, ("127.0.0.1", int(port)))
-        except (OSError, ValueError):
-            pass
-
-
-def receive_event(packet: bytes, token: str) -> bool:
-    """Accept one event from a managed child, authenticated to this launch."""
-    try:
-        data = json.loads(packet)
-        event = data["event"]
-        if data["token"] != token or not isinstance(event, dict):
-            return False
-        if not all(isinstance(event.get(field), str) for field in ("time", "source", "phase", "detail")):
-            return False
-        entry = {
-            "time": event["time"][:40],
-            "pid": int(event.get("pid", 0)),
-            "source": redact(event["source"])[:80],
-            "phase": redact(event["phase"])[:80],
-            "detail": redact(event["detail"])[:4000],
-            "turn_id": str(event.get("turn_id", ""))[:64],
-            "channel": str(event.get("channel", ""))[:32],
-        }
-        _append(entry)
-        return True
-    except (ValueError, TypeError, KeyError):
-        return False
+image_failure = reply_failure  # Existing image-only viewers.
 
 
 def session_snapshot() -> tuple[int, list[dict]]:
@@ -128,12 +48,5 @@ def session_snapshot() -> tuple[int, list[dict]]:
         return _REVISION, list(_EVENTS)
 
 
-def chat_snapshot() -> tuple[int, list[dict]]:
-    with _LOCK:
-        return _CHAT_REVISION, list(_CHAT_EVENTS)
-
-
 def format_event(event: dict) -> str:
-    stamp = str(event["time"])[11:23]
-    detail = str(event["detail"]).replace("\r", "").replace("\n", "\n    ")
-    return f"{stamp}  [{event['source']}] {event['phase']}  {detail}".rstrip()
+    return "{time}  [{source}]  {phase}  {detail}".format(**event).rstrip()
